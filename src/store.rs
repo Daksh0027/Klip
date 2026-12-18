@@ -1,0 +1,329 @@
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const MAX_BYTES: usize = 1024 * 1024;
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_history.sql"),
+    include_str!("../migrations/002_screenshots.sql"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum Kind {
+    Text = 0,
+    Files = 2,
+}
+
+pub struct Clip {
+    pub kind: Kind,
+    pub text: String,
+    pub source: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Hit {
+    pub id: i64,
+    pub files: bool,
+    pub screenshot: bool,
+    pub ocr_state: i64,
+    pub thumbnail: Option<Vec<u8>>,
+    pub preview: String,
+    pub source: Option<String>,
+    pub seen: i64,
+    pub pinned: bool,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn configure(db: &Connection) -> Result<()> {
+    db.busy_timeout(Duration::from_secs(2))?;
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;
+        PRAGMA cache_size=-2048; PRAGMA mmap_size=16777216;",
+    )?;
+    Ok(())
+}
+
+fn migrate(db: &mut Connection, migrations: &[&str]) -> Result<()> {
+    let current: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(
+        current >= 0 && current <= migrations.len() as i64,
+        "This history needs a newer Klip version"
+    );
+    for (i, sql) in migrations.iter().enumerate().skip(current as usize) {
+        let tx = db.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as i64 + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+pub struct Writer(pub Connection);
+impl Writer {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut db = Connection::open(path)?;
+        configure(&db)?;
+        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        ensure!(
+            mode == "wal",
+            "History requires a local volume supporting SQLite WAL"
+        );
+        db.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;")?;
+        migrate(&mut db, MIGRATIONS)?;
+        Ok(Self(db))
+    }
+    pub fn consented(&self) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='consent_v1' AND value='yes')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn consent(&self) -> Result<()> {
+        self.0
+            .execute("INSERT OR REPLACE INTO meta VALUES('consent_v1','yes')", [])?;
+        Ok(())
+    }
+    pub fn add(&self, item: &Clip, time: i64) -> Result<()> {
+        ensure!(
+            !item.text.is_empty() && item.text.len() <= MAX_BYTES && !item.text.contains('\0'),
+            "Invalid text"
+        );
+        let hash = blake3::hash(item.text.as_bytes());
+        self.0
+            .prepare_cached(
+                "INSERT INTO items(kind,hash,text,source_exe,created_at,last_seen_at)
+            VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(kind,hash) DO UPDATE SET
+            copies=copies+1,last_seen_at=excluded.last_seen_at,source_exe=excluded.source_exe",
+            )?
+            .execute(params![
+                item.kind as i64,
+                hash.as_bytes().as_slice(),
+                item.text,
+                item.source,
+                time
+            ])?;
+        Ok(())
+    }
+    pub fn pin(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("UPDATE items SET pinned=1-pinned WHERE id=?", [id])?;
+        Ok(())
+    }
+    pub fn add_screenshot(
+        &self,
+        hash: &[u8; 32],
+        png: &[u8],
+        thumbnail: &[u8],
+        source: Option<&str>,
+        time: i64,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        let id: i64 = tx.query_row(
+            "INSERT INTO items(kind,hash,source_exe,created_at,last_seen_at,ocr_state)
+             VALUES(1,?1,?2,?3,?3,0) ON CONFLICT(kind,hash) DO UPDATE SET
+             copies=copies+1,last_seen_at=excluded.last_seen_at,source_exe=excluded.source_exe,
+             ocr_state=CASE WHEN ocr_state IN (2,3) THEN 0 ELSE ocr_state END RETURNING id",
+            params![hash.as_slice(), source, time],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO screenshots VALUES(?1,?2,?3,?4) ON CONFLICT(item_id) DO NOTHING",
+            params![id, png, png.len() as i64, thumbnail],
+        )?;
+        tx.execute_batch("DELETE FROM items WHERE id IN (
+            SELECT id FROM (
+                SELECT id,
+                    row_number() OVER (ORDER BY pinned DESC,last_seen_at DESC,id DESC) AS position,
+                    sum(png_bytes+length(thumb)) OVER (ORDER BY pinned DESC,last_seen_at DESC,id DESC) AS bytes
+                FROM items JOIN screenshots ON item_id=id
+            ) WHERE position>5000 OR bytes>2147483648
+        ) AND pinned=0")?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn finish_ocr(&self, id: i64, state: i64, text: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "UPDATE items SET ocr_state=?1,ocr_text=?2 WHERE id=?3 AND kind=1 AND ocr_state=0",
+            params![state, text, id],
+        )?;
+        Ok(())
+    }
+    pub fn delete(&self, id: i64) -> Result<()> {
+        self.0.execute("DELETE FROM items WHERE id=?", [id])?;
+        Ok(())
+    }
+    pub fn used(&self, id: i64, paste: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE items SET last_used_at=?1,paste_requests=paste_requests+?2,
+            copy_only_count=copy_only_count+(1-?2) WHERE id=?3",
+            params![now(), paste, id],
+        )?;
+        Ok(())
+    }
+    pub fn prune(&self, time: i64) -> Result<()> {
+        let cutoff = time - 180 * 86_400_000;
+        while self.0.execute("DELETE FROM items WHERE id IN
+            (SELECT id FROM items WHERE pinned=0 AND last_seen_at<CASE WHEN kind=1 THEN ?2 ELSE ?1 END
+             ORDER BY last_seen_at,id LIMIT 500)",[cutoff,time-90*86_400_000])?==500 {}
+        while self.0.execute(
+            "DELETE FROM items WHERE id IN
+            (SELECT id FROM items WHERE pinned=0 ORDER BY last_seen_at,id
+             LIMIT min(500,max(0,(SELECT count(*) FROM items)-50000)))",
+            [],
+        )? == 500
+        {}
+        Ok(())
+    }
+}
+
+pub fn terms(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .take(16)
+}
+
+pub struct Reader(Connection);
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure(&db)?;
+        Ok(Self(db))
+    }
+    pub fn full(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT text FROM items WHERE id=? AND text IS NOT NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn recognized_text(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT coalesce(text,nullif(ocr_text,'')) FROM items WHERE id=?",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+    pub fn screenshot(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .0
+            .query_row("SELECT png FROM screenshots WHERE item_id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+    pub fn pending_screenshot(&self) -> Result<Option<(i64, Vec<u8>)>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT id,png FROM items JOIN screenshots ON item_id=id
+            WHERE kind=1 AND ocr_state=0 ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    pub fn search(&self, q: &str) -> Result<Vec<Hit>> {
+        let recent = q.trim().is_empty();
+        let expr = terms(q)
+            .map(|s| format!("\"{s}\"*"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if !recent && expr.is_empty() {
+            return Ok(vec![]);
+        }
+        let sql = if recent {
+            "SELECT id,kind,substr(coalesce(text,ocr_text,''),1,240),source_exe,last_seen_at,pinned,ocr_state,thumb
+             FROM items LEFT JOIN screenshots ON item_id=id ORDER BY pinned DESC,last_seen_at DESC,id DESC LIMIT 50"
+        } else {
+            "WITH candidates AS MATERIALIZED (
+                SELECT rowid AS matched,rank FROM items_fts WHERE items_fts MATCH ? ORDER BY rank LIMIT 200
+             ) SELECT id,kind,substr(coalesce(text,ocr_text,''),1,240),source_exe,last_seen_at,pinned,ocr_state,thumb
+             FROM candidates JOIN items ON id=matched LEFT JOIN screenshots ON item_id=id
+             ORDER BY rank,pinned DESC,last_seen_at DESC,id DESC"
+        };
+        let mut stmt = self.0.prepare_cached(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter((!recent).then_some(expr)), |r| {
+            let text: String = r.get(2)?;
+            Ok(Hit {
+                id: r.get(0)?,
+                files: r.get::<_, i64>(1)? == 2,
+                screenshot: r.get::<_, i64>(1)? == 1,
+                ocr_state: r.get(6)?,
+                thumbnail: r.get(7)?,
+                preview: text.split_whitespace().collect::<Vec<_>>().join(" "),
+                source: r.get(3)?,
+                seen: r.get(4)?,
+                pinned: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn screenshot_migration_preserves_text_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("old.db");
+        let mut old = Connection::open(&path)?;
+        migrate(&mut old, &MIGRATIONS[..1])?;
+        let old = Writer(old);
+        old.consent()?;
+        old.add(
+            &Clip {
+                kind: Kind::Text,
+                text: "migration canary".into(),
+                source: None,
+            },
+            now(),
+        )?;
+        drop(old);
+        let upgraded = Writer::open(&path)?;
+        assert!(upgraded.consented()?);
+        let reader = Reader::open(&path)?;
+        let rows = reader.search("migr")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            reader.recognized_text(rows[0].id)?.as_deref(),
+            Some("migration canary")
+        );
+        assert!(reader.pending_screenshot()?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn failed_migration_rolls_back() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        assert!(migrate(&mut db, &["CREATE TABLE tmp(id); BROKEN;"]).is_err());
+        migrate(&mut db, &["CREATE TABLE tmp(id);"])?;
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    }
+}

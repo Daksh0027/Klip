@@ -1,0 +1,10 @@
+/target/
+**/target/
+*.db
+*.db-shm
+*.db-wal
+*.lockfile
+/settings.json
+/models/
+*.pdb
+/dist/

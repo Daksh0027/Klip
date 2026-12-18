@@ -1,0 +1,389 @@
+//! Windows shell integration. The window procedure forwards actions into
+//! the main event loop so reentrant Win32 callbacks never alias mutable App state.
+use crate::theme;
+use crate::view::{self, HEIGHT, WIDTH, view};
+use anyhow::{Result, ensure};
+use klip::config::Settings;
+use std::{
+    path::Path,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+pub const TRAY: u32 = WM_APP + 10;
+pub const EDITED: u32 = WM_APP + 11;
+pub const HIDE: u32 = WM_APP + 12;
+pub const CLICK: u32 = WM_APP + 13;
+const TRAY_CALLBACK: u32 = WM_APP + 14;
+pub const SHELL_READY: u32 = WM_APP + 15;
+pub const THEME_CHANGED: u32 = WM_APP + 16;
+pub const BLUR: usize = 10;
+pub const REPLAY: usize = 11;
+pub const OPEN: u32 = 1;
+pub const PAUSE: u32 = 2;
+pub const RELOAD: u32 = 3;
+pub const CLEAR: u32 = 4;
+pub const STATUS: u32 = 5;
+pub const QUIT: u32 = 6;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn dialog(text: &str, kind: u32) -> i32 {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            w!("Klip"),
+            kind | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    }
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match message {
+            TRAY_CALLBACK => {
+                PostMessageW(hwnd, TRAY, wp, lp);
+            }
+            msg if msg >= 0xc000 && msg == RegisterWindowMessageW(w!("TaskbarCreated")) => {
+                PostMessageW(hwnd, SHELL_READY, 0, 0);
+            }
+            WM_PAINT => view::paint(hwnd),
+            WM_ERASEBKGND => return 1,
+            WM_SETTINGCHANGE
+            | WM_THEMECHANGED
+            | WM_SYSCOLORCHANGE
+            | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                PostMessageW(hwnd, THEME_CHANGED, 0, 0);
+                return DefWindowProcW(hwnd, message, wp, lp);
+            }
+            WM_CTLCOLOREDIT => {
+                let colors = theme::current();
+                SetTextColor(wp as HDC, colors.text);
+                SetBkColor(wp as HDC, colors.surface);
+                SetDCBrushColor(wp as HDC, colors.surface);
+                return GetStockObject(DC_BRUSH) as isize;
+            }
+            WM_CLOSE => {
+                PostMessageW(hwnd, HIDE, 0, 0);
+            }
+            WM_COMMAND if wp >> 16 == EN_CHANGE as usize => {
+                PostMessageW(hwnd, EDITED, 0, 0);
+            }
+            WM_COMMAND if wp >> 16 == EN_SETFOCUS as usize => {
+                view(|v| v.list = false);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_ACTIVATE => {
+                if wp & 0xffff == WA_INACTIVE as usize {
+                    SetTimer(hwnd, BLUR, 120, None);
+                } else {
+                    KillTimer(hwnd, BLUR);
+                }
+            }
+            WM_LBUTTONUP => {
+                PostMessageW(hwnd, CLICK, 0, lp);
+            }
+            _ => return DefWindowProcW(hwnd, message, wp, lp),
+        }
+        0
+    }
+}
+
+pub struct Shell {
+    pub hwnd: HWND,
+    pub edit: HWND,
+    pub paused: bool,
+    font: HFONT,
+    icons: [HICON; 2],
+    binding: Option<(u32, u32)>,
+    hotkey_id: i32,
+    shortcut: String,
+}
+
+impl Shell {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let class = WNDCLASSW {
+                style: CS_DROPSHADOW,
+                lpfnWndProc: Some(procedure),
+                hInstance: GetModuleHandleW(null()),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: w!("Klip.Palette"),
+                ..Default::default()
+            };
+            ensure!(RegisterClassW(&class) != 0, "Cannot register the palette");
+            theme::set(theme::Theme::system());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                class.lpszClassName,
+                w!("Klip"),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                WIDTH,
+                HEIGHT,
+                null_mut(),
+                null_mut(),
+                class.hInstance,
+                null(),
+            );
+            ensure!(!hwnd.is_null(), "Cannot create the palette");
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                50,
+                12,
+                540,
+                28,
+                hwnd,
+                null_mut(),
+                class.hInstance,
+                null(),
+            );
+            ensure!(!edit.is_null(), "Cannot create the search field");
+            SendMessageW(edit, EM_LIMITTEXT, 256, 0);
+            SendMessageW(
+                edit,
+                EM_SETCUEBANNER,
+                1,
+                w!("Search clipboard history") as isize,
+            );
+            let mut shell = Self {
+                hwnd,
+                edit,
+                paused: false,
+                font: null_mut(),
+                icons: [view::icon(false), view::icon(true)],
+                binding: None,
+                hotkey_id: 1,
+                shortcut: String::new(),
+            };
+            shell.position();
+            Ok(shell)
+        }
+    }
+    pub fn position(&mut self) {
+        unsafe {
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor);
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(monitor, &mut info);
+            let work = info.rcWork;
+            let mut x = 96;
+            let mut y = 96;
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) != 0 {
+                x = 96;
+            }
+            let dpi = (x as i32)
+                .min((work.right - work.left) * 96 / WIDTH)
+                .min((work.bottom - work.top) * 96 / HEIGHT)
+                .max(48);
+            let px = |v: i32| (v * dpi + 48) / 96;
+            let (width, height) = (px(WIDTH), px(HEIGHT));
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                work.left + (work.right - work.left - width) / 2,
+                work.top + (work.bottom - work.top - height) / 2,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            );
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(18), px(18));
+            if SetWindowRgn(self.hwnd, region, 1) == 0 {
+                DeleteObject(region);
+            }
+            MoveWindow(self.edit, px(50), px(13), px(535), px(28), 1);
+            let font = view::font(px(19), false);
+            SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            self.font = font;
+            view(|v| v.dpi = dpi);
+        }
+    }
+    pub fn refresh(&self) {
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    pub fn refresh_theme(&mut self) {
+        let colors = theme::Theme::system();
+        if theme::current() == colors {
+            return;
+        }
+        theme::set(colors);
+        let updated = [view::icon(false), view::icon(true)];
+        let mut old = updated;
+        for (icon, next) in self.icons.iter_mut().zip(&mut old) {
+            if !next.is_null() {
+                std::mem::swap(icon, next);
+            }
+        }
+        self.tray(false);
+        unsafe {
+            for icon in old {
+                if !icon.is_null() {
+                    DestroyIcon(icon);
+                }
+            }
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+    pub fn query(&self) -> String {
+        let mut buf = [0; 257];
+        let len = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), 257) };
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+    pub fn configure(&mut self, root: &Path) {
+        let Ok((name, key)) =
+            Settings::load(root).and_then(|s| Ok((s.hotkey.clone(), s.binding()?)))
+        else {
+            dialog(
+                &format!(
+                    "Cannot read a valid hotkey in {}. Use Ctrl+Shift+V or a similar shortcut, then choose Reload hotkey in the tray. Any previous shortcut stays active.",
+                    root.join("settings.json").display()
+                ),
+                MB_ICONWARNING,
+            );
+            return;
+        };
+        if Some(key) == self.binding {
+            return;
+        }
+        let next = 3 - self.hotkey_id;
+        unsafe {
+            if RegisterHotKey(self.hwnd, next, key.0, key.1) == 0 {
+                dialog(
+                    &format!(
+                        "{name} is unavailable. Click the Klip tray icon to open history. Edit {} and choose Reload hotkey. Any previous shortcut stays active.",
+                        root.join("settings.json").display()
+                    ),
+                    MB_ICONWARNING,
+                );
+                return;
+            }
+            if self.binding.is_some() {
+                UnregisterHotKey(self.hwnd, self.hotkey_id);
+            }
+        }
+        self.hotkey_id = next;
+        self.binding = Some(key);
+        self.shortcut = name;
+    }
+    fn data(&self) -> NOTIFYICONDATAW {
+        let mut n = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+            uCallbackMessage: TRAY_CALLBACK,
+            hIcon: self.icons[self.paused as usize],
+            ..Default::default()
+        };
+        let tip = if self.paused {
+            "Klip • Paused".into()
+        } else {
+            format!("Klip • Clipboard history  {}", self.shortcut)
+        };
+        copy_str(&mut n.szTip, &tip);
+        n
+    }
+    pub fn tray(&self, add: bool) -> bool {
+        unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &self.data()) != 0 }
+    }
+    pub fn notice(&self, s: &str) {
+        let mut n = self.data();
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = NIIF_INFO;
+        copy_str(&mut n.szInfoTitle, "Klip");
+        copy_str(&mut n.szInfo, s);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &n);
+        }
+    }
+    pub fn menu(&self) -> u32 {
+        unsafe {
+            let menu = CreatePopupMenu();
+            for (id, label) in [
+                (OPEN, "Open history"),
+                (
+                    PAUSE,
+                    if self.paused {
+                        "Resume capture"
+                    } else {
+                        "Pause capture"
+                    },
+                ),
+                (RELOAD, "Reload hotkey"),
+                (STATUS, "Capture status"),
+                (CLEAR, "Clear unpinned history…"),
+                (QUIT, "Quit Klip"),
+            ] {
+                if id == CLEAR || id == QUIT {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+                AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
+            }
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            id as u32
+        }
+    }
+}
+
+fn copy_str(dst: &mut [u16], s: &str) {
+    let n = dst.len() - 1;
+    for (out, c) in dst.iter_mut().take(n).zip(s.encode_utf16()) {
+        *out = c
+    }
+}
+impl Drop for Shell {
+    fn drop(&mut self) {
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.data());
+            UnregisterHotKey(self.hwnd, self.hotkey_id);
+            DestroyWindow(self.hwnd);
+            DeleteObject(self.font);
+            for icon in self.icons {
+                DestroyIcon(icon);
+            }
+        }
+    }
+}

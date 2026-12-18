@@ -1,0 +1,72 @@
+# Klip for Windows
+
+Klip saves copied text, file paths and screenshots locally. Press **Ctrl+Shift+V**, type the beginning of a word, and press **Enter** to paste the selected result into the app you came from.
+
+On Windows x64, the same prefix search covers copied text and words recognized in screenshots.
+
+The palette follows Windows app mode, accent color and contrast themes. It updates when Windows changes these settings.
+
+![Klip showing synthetic history](docs/palette.png)
+
+## Start
+
+1. Open `klip.exe`. The first launch asks whether to save clipboard history for this profile. Choosing **No** exits without starting capture.
+2. Choose **Yes** and look for the green K in the notification area, possibly under hidden icons. Klip saves new copies while it runs. Copy text in another app, then press **Ctrl+Shift+V**.
+3. Type part of a word. For example, `conn res` finds `connection reset`. Search uses up to 16 word prefixes and ranks matches across them. Punctuation separates words. The empty query shows the latest 50 entries with pins first.
+4. Right-click the tray icon to pause, resume, view skipped-copy counts, clear unpinned history or quit. Pause lasts until resume or exit. Klip does not install itself at startup.
+
+## Search a screenshot
+
+With Klip running, press **Win+Shift+S** and snip an area containing text. Make sure the screenshot is copied to your Windows clipboard. Open Klip and type a word from the snip. Large screenshots can take a moment to index.
+
+OCR runs locally using the Windows recognizer for your installed languages. If a row says **OCR unavailable**, check the OCR optional feature for your language under Windows **Settings → Time & language → Language & region**. Copy the screenshot again to retry after enabling it. Microsoft documents package identity as a requirement for supported desktop OCR. The unpackaged build was verified on Windows 11 build 26200. [Windows OCR documentation](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr)
+
+| Shortcut or action | Result |
+|---|---|
+| Ctrl+Shift+V | Show or dismiss history |
+| ↑ / ↓ or Page Up / Page Down | Select a result |
+| Enter or click | Paste the original screenshot or text |
+| Shift+Enter | Paste recognized text from a screenshot |
+| Ctrl+Enter or Ctrl+click | Copy the selected screenshot or text without automatic paste |
+| Ctrl+P | Pin or unpin the selected item |
+| Tab | Move between the search field and list |
+| Space in the list | Preview the selected screenshot |
+| Delete in the list | Delete the selected item, including a pinned one |
+| Esc or switch windows | Dismiss history |
+
+Opening from the tray has no reliable paste destination, so selecting a result copies it for manual paste. The same fallback applies when Windows refuses to restore the target. Check the destination and clipboard before retrying. Copied file lists paste as newline-separated paths. Klip never opens the files.
+
+## Privacy and limits
+
+**The database is plaintext.** Screenshots and recognized text may contain sensitive information. Klip skips the Windows exclusion flag, denied or invalid history permission, and its own replays. It sets both Windows history and cloud permission to zero on replay. Other applications with clipboard access may still read replayed data.
+
+- The default folder is `%LOCALAPPDATA%\Klip`. Use `klip.exe --portable` to keep the profile beside the executable on a writable local drive. Each profile has its own consent, settings and lock.
+- Klip records text, screenshots, recognized text, source executable name when available, timestamps, counters and pins. It stores no window titles. It has no account, model download, telemetry or application network client.
+- The maximum accepted text is 1 MiB of UTF-8. Oversized, malformed, unsupported or rapidly replaced data may be skipped. File drops need Unicode paths. Preview rows use the first 240 characters. Pasting retrieves the entire accepted item.
+- PNG and common 24-bit and 32-bit Windows bitmap clipboard formats are accepted up to 40 MiB of input and 10 megapixels. Screenshots and thumbnails are stored in a separate table in the same database. OCR downsizes large images to 2048 px on the longest side.
+- Maintenance targets 50,000 entries and a 180-day lifetime for unpinned text or 90 days for screenshots. New screenshots enforce an additional 5,000-image and 2 GiB image-data limit. Pins survive pruning and bulk clearing. Deletion is logical and does not guarantee secure erasure or clear Windows' clipboard.
+- To remove the whole local profile, quit Klip and remove its `klip.db`, any `klip.db-wal` and `klip.db-shm`, `klip.lockfile` and `settings.json`. Preserve any unrelated files in a portable folder.
+
+To change the shortcut, edit `settings.json` in that folder, then select **Reload hotkey** from the tray. If registration fails, the previous binding stays active. You can still click the tray icon.
+
+```json
+{ "hotkey": "Ctrl+Alt+K" }
+```
+
+## Build and verify
+
+Use Windows x64, Microsoft C++ Build Tools with a Windows SDK, and rustup with its MSVC host. The toolchain file pins Rust 1.96.0. The first build needs registry access for dependencies. SQLite and the C runtime are linked into the application.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+.\target\release\klip.exe
+```
+
+If PowerShell cannot find Cargo, add `$HOME\.cargo\bin` to the current session's PATH. Separate opt-in desktop tests overwrite the Windows clipboard. See the [experiment log](docs/experiments/README.md) for instructions and measurements.
+
+[Implementation plan](docs/implementation-plan.md) · [Design review](docs/design-review.md) · [Original design brief](docs/design-brief.md)
+
+The design brief describes the planned product. This README describes what runs today.

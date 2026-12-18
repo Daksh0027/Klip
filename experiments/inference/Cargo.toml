@@ -1,0 +1,14 @@
+[package]
+name = "klip-inference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17", "std"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+strip = true
+panic = "abort"

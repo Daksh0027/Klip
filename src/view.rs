@@ -1,0 +1,448 @@
+//! Native text entry plus a double-buffered result list. All coordinates are
+//! in 96-DPI logical units, including hit testing.
+use crate::theme;
+use klip::store::{Hit, now, terms};
+use std::{cell::RefCell, ptr::null_mut};
+use windows_sys::{
+    Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*},
+    core::w,
+};
+
+pub const WIDTH: i32 = 720;
+pub const HEIGHT: i32 = 448;
+pub const ROWS: usize = 10;
+pub struct Preview {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
+}
+const TOP: i32 = 84;
+const ROW: i32 = 32;
+#[derive(Default)]
+pub struct View {
+    pub rows: Vec<Hit>,
+    pub query: String,
+    pub selected: usize,
+    pub top: usize,
+    pub list: bool,
+    pub paused: bool,
+    pub loading: bool,
+    pub error: bool,
+    pub dpi: i32,
+    pub preview: Option<Preview>,
+}
+
+thread_local! {static VIEW:RefCell<View>=RefCell::new(View::default());}
+pub fn view<T>(f: impl FnOnce(&mut View) -> T) -> T {
+    VIEW.with_borrow_mut(f)
+}
+
+pub fn font(size: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+pub fn icon(paused: bool) -> HICON {
+    let colors = theme::current();
+    let background = if paused { colors.muted } else { colors.icon };
+    let glyph = if theme::luminance(background) > 0.179 {
+        0xff000000
+    } else {
+        0xffffffff
+    };
+    let background = 0xff000000 | (background.swap_bytes() >> 8);
+    let mut pixels = [0u32; 32 * 32];
+    for y in 0i32..32 {
+        for x in 0i32..32 {
+            let dx = (x - 16).abs().saturating_sub(9).max(0);
+            let dy = (y - 16).abs().saturating_sub(9).max(0);
+            if dx * dx + dy * dy > 42 {
+                continue;
+            }
+            let mark = (7..25).contains(&y)
+                && if paused {
+                    (9..14).contains(&x) || (18..23).contains(&x)
+                } else {
+                    (8..12).contains(&x) || (x >= 11 && (x - 14 - (y - 16).abs()).abs() <= 2)
+                };
+            pixels[((31 - y) * 32 + x) as usize] = if mark { glyph } else { background };
+        }
+    }
+    unsafe {
+        CreateIcon(
+            null_mut(),
+            32,
+            32,
+            1,
+            32,
+            [0; 128].as_ptr(),
+            pixels.as_ptr().cast(),
+        )
+    }
+}
+
+fn age(ms: i64) -> String {
+    let t = now().saturating_sub(ms) / 1000;
+    match t {
+        ..60 => "now".into(),
+        60..3600 => format!("{}m", t / 60),
+        3600..86400 => format!("{}h", t / 3600),
+        _ => format!("{}d", t / 86400),
+    }
+}
+
+impl View {
+    pub fn selected_id(&self) -> Option<i64> {
+        self.rows.get(self.selected).map(|r| r.id)
+    }
+    pub fn select(&mut self, i: usize) {
+        self.selected = i.min(self.rows.len().saturating_sub(1));
+        self.top = self
+            .top
+            .min(self.selected)
+            .max((self.selected + 1).saturating_sub(ROWS));
+        self.top = self.top.min(self.rows.len().saturating_sub(ROWS));
+    }
+    pub fn row_at(&self, y: i32) -> Option<usize> {
+        let y = y * 96 / self.dpi.max(1) - TOP;
+        if !(0..ROW * ROWS as i32).contains(&y) {
+            return None;
+        }
+        let i = self.top + (y / ROW) as usize;
+        (i < self.rows.len()).then_some(i)
+    }
+    pub(crate) fn render(&self, dc: HDC) {
+        let colors = theme::current();
+        let draw = Canvas(dc);
+        draw.fill(0, 0, WIDTH, HEIGHT, colors.border);
+        draw.fill(1, 1, WIDTH - 2, HEIGHT - 2, colors.surface);
+        draw.fill(1, 52, WIDTH - 2, 1, colors.divider);
+        draw.fill(1, 409, WIDTH - 2, 1, colors.divider);
+        draw.fill(1, 410, WIDTH - 2, 37, colors.footer);
+        let small = font(13, false);
+        let label = font(13, true);
+        let normal = font(15, false);
+        let large = font(19, true);
+        let glyph = unsafe {
+            CreateFontW(
+                -17,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Segoe MDL2 Assets"),
+            )
+        };
+        let old = unsafe { SelectObject(dc, glyph) };
+        if let Some(preview) = &self.preview {
+            draw.text(20, 26, 550, "Screenshot preview", colors.text, large, false);
+            draw.bitmap(
+                (WIDTH - preview.width) / 2,
+                54 + (354 - preview.height) / 2,
+                preview,
+            );
+            draw.text(
+                19,
+                428,
+                600,
+                "Esc or Space   Back to results",
+                colors.muted,
+                small,
+                false,
+            );
+        } else {
+            draw.text(20, 26, 25, "\u{E721}", colors.accent, glyph, false);
+            draw.text(
+                605,
+                26,
+                93,
+                if self.paused { "Paused" } else { "Klip" },
+                if self.paused {
+                    colors.muted
+                } else {
+                    colors.accent
+                },
+                large,
+                true,
+            );
+            let title = if self.query.trim().is_empty() {
+                "Recent history"
+            } else {
+                "Search results"
+            };
+            draw.text(20, 68, 210, title, colors.muted, label, false);
+            if self.loading {
+                draw.text(225, 68, 150, "Searching…", colors.muted, small, false)
+            }
+            draw.text(510, 68, 115, "Source", colors.muted, label, true);
+            draw.text(634, 68, 62, "Copied", colors.muted, label, true);
+            if self.rows.is_empty() && !self.loading {
+                let (heading, detail) = if self.error {
+                    (
+                        "History unavailable",
+                        "Check the data folder and available disk space.",
+                    )
+                } else if !self.query.is_empty() {
+                    (
+                        "No matching copies",
+                        "Try the beginning of a word or a shorter phrase.",
+                    )
+                } else if self.paused {
+                    (
+                        "Capture is paused",
+                        "Use the tray menu to resume saving copies.",
+                    )
+                } else {
+                    (
+                        "Your history is empty",
+                        "Copy some text or file paths to see them here.",
+                    )
+                };
+                draw.text(36, 207, 646, heading, colors.text, large, false);
+                draw.text(36, 240, 646, detail, colors.muted, normal, false);
+            }
+            for (i, hit) in self.rows.iter().enumerate().skip(self.top).take(ROWS) {
+                let y = TOP + ROW * (i - self.top) as i32;
+                let selected = i == self.selected;
+                let (ink, secondary, accent) = if selected && colors.contrast {
+                    (
+                        colors.selected_text,
+                        colors.selected_text,
+                        colors.selected_text,
+                    )
+                } else {
+                    (colors.text, colors.muted, colors.accent)
+                };
+                if selected {
+                    draw.fill(9, y, 702, ROW - 1, colors.selected);
+                    draw.fill(9, y + 4, 3, ROW - 9, accent);
+                }
+                let logo = if hit.pinned {
+                    "\u{E718}"
+                } else if hit.screenshot {
+                    "\u{EB9F}"
+                } else if hit.files {
+                    "\u{E8B7}"
+                } else {
+                    "\u{E8C8}"
+                };
+                if let Some(pixels) = hit.thumbnail.as_deref().filter(|_| !hit.pinned) {
+                    draw.pixels(19, y + 4, 24, 24, pixels);
+                } else {
+                    draw.text(
+                        20,
+                        y + 15,
+                        24,
+                        logo,
+                        if hit.pinned || selected {
+                            accent
+                        } else {
+                            secondary
+                        },
+                        glyph,
+                        false,
+                    );
+                }
+                if !self.query.is_empty() {
+                    draw.underline_matches(&hit.preview, &self.query, normal, y, accent);
+                }
+                let preview = if hit.screenshot && hit.preview.is_empty() {
+                    match hit.ocr_state {
+                        0 => "Screenshot · Reading text…",
+                        2 => "Screenshot · OCR failed",
+                        3 => "Screenshot · OCR unavailable",
+                        _ => "Screenshot · No text found",
+                    }
+                } else if hit.preview.is_empty() {
+                    "(whitespace)"
+                } else {
+                    &hit.preview
+                };
+                draw.text(50, y + 15, 445, preview, ink, normal, false);
+                let source = hit.source.as_deref().unwrap_or("—");
+                draw.text(
+                    503,
+                    y + 15,
+                    122,
+                    source.strip_suffix(".exe").unwrap_or(source),
+                    secondary,
+                    small,
+                    true,
+                );
+                draw.text(634, y + 15, 62, &age(hit.seen), secondary, small, true);
+            }
+            if self.rows.len() > ROWS {
+                let h = 320 * ROWS / self.rows.len();
+                let offset = (320 - h) * self.top / (self.rows.len() - ROWS);
+                draw.fill(714, TOP + offset as i32, 3, h as i32, colors.muted);
+            }
+            let actions = if self.list
+                && self
+                    .rows
+                    .get(self.selected)
+                    .is_some_and(|hit| hit.screenshot)
+            {
+                "Enter   Paste image      Shift+Enter   Paste text      Space   Preview      Tab   Search"
+            } else if self.list {
+                "Enter   Paste      Ctrl+Enter   Copy      Ctrl+P   Pin      Del   Delete      Tab   Search"
+            } else {
+                "↑ ↓   Select      Enter   Paste      Ctrl+Enter   Copy      Ctrl+P   Pin      Tab   List"
+            };
+            draw.text(19, 428, 610, actions, colors.muted, small, false);
+            draw.text(630, 428, 67, "Esc   Close", colors.muted, small, true);
+        }
+        unsafe {
+            SelectObject(dc, old);
+            for f in [small, label, normal, large, glyph] {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+
+struct Canvas(HDC);
+impl Canvas {
+    fn bitmap(&self, x: i32, y: i32, img: &Preview) {
+        self.pixels(x, y, img.width, img.height, &img.pixels)
+    }
+    fn pixels(&self, x: i32, y: i32, width: i32, height: i32, bgra: &[u8]) {
+        if bgra.len() != (width * height * 4) as usize {
+            return;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        unsafe {
+            StretchDIBits(
+                self.0,
+                x,
+                y,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                bgra.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+    fn fill(&self, x: i32, y: i32, width: i32, height: i32, color: u32) {
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            FillRect(
+                self.0,
+                &RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+                brush,
+            );
+            DeleteObject(brush);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn text(&self, x: i32, y: i32, width: i32, s: &str, color: u32, font: HFONT, right: bool) {
+        let s: Vec<_> = s.encode_utf16().collect();
+        let mut area = RECT {
+            left: x,
+            top: y - 15,
+            right: x + width,
+            bottom: y + 15,
+        };
+        unsafe {
+            SetTextColor(self.0, color);
+            SelectObject(self.0, font);
+            DrawTextW(
+                self.0,
+                s.as_ptr(),
+                s.len() as i32,
+                &mut area,
+                DT_SINGLELINE
+                    | DT_VCENTER
+                    | DT_END_ELLIPSIS
+                    | DT_NOPREFIX
+                    | if right { DT_RIGHT } else { 0 },
+            );
+        }
+    }
+    fn underline_matches(&self, s: &str, q: &str, font: HFONT, y: i32, accent: u32) {
+        let lower = s.to_ascii_lowercase();
+        let width = |part: &str| {
+            let chars: Vec<_> = part.encode_utf16().collect();
+            let mut size = SIZE::default();
+            unsafe {
+                GetTextExtentPoint32W(self.0, chars.as_ptr(), chars.len() as i32, &mut size);
+            }
+            size.cx
+        };
+        unsafe {
+            SelectObject(self.0, font);
+        }
+        for term in terms(q) {
+            if let Some(start) = lower.find(&term.to_ascii_lowercase()) {
+                let left = width(&s[..start]);
+                let right = width(&s[..start + term.len()]).min(430);
+                if left < right {
+                    self.fill(50 + left, y + 23, right - left, 2, accent);
+                }
+            }
+        }
+    }
+}
+
+pub fn paint(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dest = BeginPaint(hwnd, &mut ps);
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect);
+        let (w, h) = (rect.right, rect.bottom);
+        let dc = CreateCompatibleDC(dest);
+        let bmp = CreateCompatibleBitmap(dest, w, h);
+        let old = SelectObject(dc, bmp);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        SetWindowExtEx(dc, WIDTH, HEIGHT, null_mut());
+        SetViewportExtEx(dc, w, h, null_mut());
+        SetBkMode(dc, TRANSPARENT as i32);
+        VIEW.with_borrow(|v| v.render(dc));
+        SetMapMode(dc, MM_TEXT);
+        BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+    }
+}
