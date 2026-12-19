@@ -197,9 +197,14 @@ impl App {
                         .notice("Could not write the clipboard. Try again.");
                     return;
                 };
+                let restored = if !copy {
+                    self.target.filter(|t| t.restore())
+                } else {
+                    None
+                };
                 self.hide();
                 if !copy {
-                    if let Some(target) = self.target.filter(|t| t.restore()) {
+                    if let Some(target) = restored {
                         self.replay = Some(Replay {
                             target,
                             sequence,
@@ -242,17 +247,32 @@ impl App {
             KillTimer(hwnd, REPLAY);
         }
         let Some(r) = self.replay.take() else { return };
-        let outcome = if r.started.elapsed() > Duration::from_millis(700) {
-            Outcome::Cancel
-        } else {
+        let outcome = if r.started.elapsed() < Duration::from_millis(700) {
             paste::attempt(hwnd, r.target, r.sequence)
+        } else {
+            Outcome::Wait
         };
-        if outcome == Outcome::Wait && unsafe { SetTimer(hwnd, REPLAY, 15, None) } != 0 {
+        if outcome == Outcome::Wait
+            && r.started.elapsed() < Duration::from_millis(700)
+            && unsafe { SetTimer(hwnd, REPLAY, 15, None) } != 0
+        {
             self.replay = Some(r);
             return;
         }
-        if outcome != Outcome::Sent {
-            self.shell.notice("Automatic paste stopped. Check the clipboard and destination before pasting manually.");
+        let notice = match outcome {
+            Outcome::Sent => None,
+            Outcome::Wait | Outcome::FocusChanged => Some(
+                "Copied. Klip could not confirm the original field. Select it and press Ctrl+V.",
+            ),
+            Outcome::ClipboardChanged => Some(
+                "The clipboard changed before Klip could paste. Select the item again to retry.",
+            ),
+            Outcome::Blocked | Outcome::Partial => Some(
+                "Windows did not complete automatic paste. Check the destination before pasting manually.",
+            ),
+        };
+        if let Some(notice) = notice {
+            self.shell.notice(notice);
         }
         self.change(Change::Used(r.id, outcome == Outcome::Sent));
     }

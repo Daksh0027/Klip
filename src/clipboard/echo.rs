@@ -39,6 +39,124 @@ pub(crate) fn trigger(hwnd: HWND) -> Result<()> {
 }
 
 const SAMPLE: &str = "Klip test • café 42";
+
+#[test]
+#[ignore = "opens a disposable Brave window and temporarily moves keyboard focus"]
+fn brave_address_bar_focus() -> Result<()> {
+    let exe = std::env::var_os("KLIP_TEST_BRAVE")
+        .ok_or_else(|| anyhow::anyhow!("Set KLIP_TEST_BRAVE to brave.exe"))?;
+    let profile = tempfile::tempdir()?;
+    let mut data = std::ffi::OsString::from("--user-data-dir=");
+    data.push(profile.path());
+    let mut child = Command::new(exe)
+        .arg(data)
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-search-engine-choice-screen",
+            "about:blank",
+        ])
+        .spawn()?;
+    unsafe extern "system" fn find_window(hwnd: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            let lookup = &mut *(data as *mut (u32, HWND));
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let mut name = [0u16; 64];
+            let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+            if pid == lookup.0
+                && IsWindowVisible(hwnd) != 0
+                && String::from_utf16_lossy(&name[..len as usize]) == "Chrome_WidgetWin_1"
+            {
+                lookup.1 = hwnd;
+                return 0;
+            }
+            1
+        }
+    }
+    let result = (|| -> Result<()> {
+        let shell = Shell::new()?;
+        let started = Instant::now();
+        let hwnd = loop {
+            let mut lookup: (u32, HWND) = (child.id(), null_mut());
+            unsafe {
+                EnumWindows(Some(find_window), (&raw mut lookup) as isize);
+            }
+            if !lookup.1.is_null() {
+                break lookup.1;
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(20),
+                "Brave test window did not open"
+            );
+            thread::sleep(Duration::from_millis(80));
+        };
+        trigger(shell.hwnd)?;
+        unsafe {
+            SetForegroundWindow(hwnd);
+        }
+        ready(|| unsafe { GetForegroundWindow() == hwnd })?;
+        unsafe {
+            let key = |key, flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let keys = [
+                key(VK_CONTROL, 0),
+                key(b'L' as u16, 0),
+                key(b'L' as u16, KEYEVENTF_KEYUP),
+                key(VK_CONTROL, KEYEVENTF_KEYUP),
+            ];
+            ensure!(SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == 4);
+        }
+        thread::sleep(Duration::from_millis(250));
+        trigger(shell.hwnd)?;
+        ensure!(unsafe { GetForegroundWindow() } == hwnd);
+        let target =
+            Target::current().ok_or_else(|| anyhow::anyhow!("Brave address bar had no focus"))?;
+        unsafe {
+            ShowWindow(shell.hwnd, SW_SHOW);
+            SetForegroundWindow(shell.hwnd);
+            SetFocus(shell.edit);
+        }
+        ensure!(unsafe { GetForegroundWindow() } == shell.hwnd);
+        ensure!(target.restore());
+        unsafe {
+            ShowWindow(shell.hwnd, SW_HIDE);
+        }
+        let returned = Instant::now();
+        let immediate = target.has_focus();
+        ready(|| target.has_focus())?;
+        println!(
+            "Brave address bar focus restored in {:?}, immediate={immediate}",
+            returned.elapsed()
+        );
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    result
+}
 fn ready(test: impl Fn() -> bool) -> Result<()> {
     let start = Instant::now();
     while !test() {

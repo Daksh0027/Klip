@@ -82,16 +82,55 @@ impl Target {
                 .zip(integrity(GetCurrentProcess()))
                 .is_some_and(|(to, from)| to <= from);
             CloseHandle(target);
-            allowed && SetForegroundWindow(self.window) != 0
+            allowed
+                && (GetForegroundWindow() == self.window || SetForegroundWindow(self.window) != 0)
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_focus(self) -> bool {
+        matches!(self.readiness(null_mut()), Focus::Ready)
+    }
+
+    fn readiness(self, palette: HWND) -> Focus {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground.is_null() || foreground == palette {
+                return Focus::Restoring;
+            }
+            if foreground != self.window {
+                return Focus::Changed;
+            }
+            let mut process = 0;
+            if GetWindowThreadProcessId(foreground, &mut process) != self.thread
+                || process != self.process
+            {
+                return Focus::Changed;
+            }
+            if Self::current() == Some(self) {
+                Focus::Ready
+            } else {
+                // The top-level window can activate before the browser has restored its edit focus.
+                Focus::Restoring
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Focus {
+    Ready,
+    Restoring,
+    Changed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Sent,
     Wait,
-    Cancel,
+    FocusChanged,
+    ClipboardChanged,
+    Blocked,
     Partial,
 }
 
@@ -109,16 +148,19 @@ fn event(key: u16, up: bool) -> INPUT {
 }
 
 fn deliver(
-    focus: bool,
+    focus: Focus,
     unchanged: bool,
     held: bool,
     mut send: impl FnMut(&[INPUT]) -> u32,
 ) -> Outcome {
-    if !focus || !unchanged {
-        return Outcome::Cancel;
+    if !unchanged {
+        return Outcome::ClipboardChanged;
     }
-    if held {
-        return Outcome::Wait;
+    match focus {
+        Focus::Changed => return Outcome::FocusChanged,
+        Focus::Restoring => return Outcome::Wait,
+        Focus::Ready if held => return Outcome::Wait,
+        Focus::Ready => {}
     }
     let chord = [
         event(VK_CONTROL, false),
@@ -128,7 +170,7 @@ fn deliver(
     ];
     match send(&chord) {
         4 => Outcome::Sent,
-        0 => Outcome::Cancel,
+        0 => Outcome::Blocked,
         n => {
             // No retry of V. Release only keys left down by the partial sequence.
             if n == 2 {
@@ -151,7 +193,7 @@ pub fn attempt(owner: HWND, target: Target, sequence: u32) -> Outcome {
         let unchanged = sequence != 0
             && GetClipboardSequenceNumber() == sequence
             && GetClipboardOwner() == owner;
-        deliver(Target::current() == Some(target), unchanged, held, |keys| {
+        deliver(target.readiness(owner), unchanged, held, |keys| {
             SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32)
         })
     }
@@ -163,9 +205,11 @@ mod tests {
     #[test]
     fn unsafe_or_held_never_injects() {
         for (f, c, h, out) in [
-            (false, true, false, Outcome::Cancel),
-            (true, false, false, Outcome::Cancel),
-            (true, true, true, Outcome::Wait),
+            (Focus::Changed, true, false, Outcome::FocusChanged),
+            (Focus::Restoring, true, false, Outcome::Wait),
+            (Focus::Restoring, false, false, Outcome::ClipboardChanged),
+            (Focus::Ready, false, false, Outcome::ClipboardChanged),
+            (Focus::Ready, true, true, Outcome::Wait),
         ] {
             assert_eq!(deliver(f, c, h, |_| panic!("unexpected injection")), out);
         }
@@ -174,7 +218,7 @@ mod tests {
     fn failed_delivery_is_never_retried() {
         for n in 0..=4 {
             let mut calls = 0;
-            let out = deliver(true, true, false, |keys| {
+            let out = deliver(Focus::Ready, true, false, |keys| {
                 calls += 1;
                 if calls == 1 {
                     assert_eq!(keys.len(), 4);
