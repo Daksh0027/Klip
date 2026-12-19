@@ -124,6 +124,105 @@ fn theme_update(shell: &mut Shell) {
     assert!(theme::current() == expected);
 }
 
+#[test]
+#[ignore = "briefly draws two test windows to verify Windows Acrylic"]
+fn desktop_acrylic() -> Result<()> {
+    use windows_sys::Win32::{
+        Graphics::Dwm::{
+            DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmFlush, DwmGetWindowAttribute,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    };
+    let shell = Shell::new()?;
+    ensure!(
+        view(|v| v.acrylic),
+        "Windows Acrylic is disabled or unavailable"
+    );
+    unsafe {
+        let mut value = 0;
+        ensure!(
+            DwmGetWindowAttribute(
+                shell.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&raw mut value).cast(),
+                size_of_val(&value) as u32
+            ) >= 0
+        );
+        assert_eq!(value, DWMSBT_TRANSIENTWINDOW);
+        let name = w!("KlipAcrylicTest");
+        let instance = GetModuleHandleW(std::ptr::null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: instance,
+            lpszClassName: name,
+            ..Default::default()
+        };
+        ensure!(RegisterClassW(&class) != 0);
+        let mut bounds = Default::default();
+        GetWindowRect(shell.hwnd, &mut bounds);
+        let backdrop = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            name,
+            std::ptr::null(),
+            WS_POPUP,
+            bounds.left - 40,
+            bounds.top - 40,
+            bounds.right - bounds.left + 80,
+            bounds.bottom - bounds.top + 80,
+            null_mut(),
+            null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        ensure!(!backdrop.is_null());
+        let blue = CreateSolidBrush(theme::rgb(0, 0, 255));
+        let red = CreateSolidBrush(theme::rgb(255, 0, 0));
+        ShowWindow(backdrop, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            shell.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
+        );
+        crate::clipboard::echo::trigger(shell.hwnd)?;
+        SetForegroundWindow(shell.hwnd);
+        ensure!(
+            GetForegroundWindow() == shell.hwnd,
+            "The test window could not take focus"
+        );
+        UpdateWindow(shell.hwnd);
+        let sample = |brush: HBRUSH| {
+            SetClassLongPtrW(backdrop, GCLP_HBRBACKGROUND, brush as isize);
+            InvalidateRect(backdrop, std::ptr::null(), 1);
+            UpdateWindow(backdrop);
+            DwmFlush();
+            thread::sleep(Duration::from_millis(100));
+            let screen = GetDC(null_mut());
+            let color = GetPixel(screen, (bounds.left + bounds.right) / 2, bounds.bottom - 95);
+            ReleaseDC(null_mut(), screen);
+            color
+        };
+        let first = sample(blue);
+        let second = sample(red);
+        DestroyWindow(backdrop);
+        UnregisterClassW(name, instance);
+        DeleteObject(blue);
+        DeleteObject(red);
+        println!("Acrylic sample colors: {first:06x}, {second:06x}");
+        assert_ne!(
+            first, second,
+            "Expected background color to affect the palette"
+        );
+        assert_ne!(first, theme::rgb(0, 0, 255), "Expected a tinted backdrop");
+        assert_ne!(second, theme::rgb(255, 0, 0), "Expected a tinted backdrop");
+    }
+    Ok(())
+}
+
 // Optional off-screen render of the synthetic fixture only. No screen capture.
 fn preview(shell: &Shell) -> Result<()> {
     let (w, h) = (view::WIDTH, view::HEIGHT);

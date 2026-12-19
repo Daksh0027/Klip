@@ -28,6 +28,7 @@ pub struct Theme {
     pub selected: u32,
     pub selected_text: u32,
     pub contrast: bool,
+    pub transparency: bool,
 }
 
 fn tint(base: u32, toward: u32, percent: u32) -> u32 {
@@ -80,6 +81,7 @@ impl Theme {
             selected,
             selected_text: text,
             contrast: false,
+            transparency: true,
         }
     }
 
@@ -112,20 +114,24 @@ impl Theme {
                     selected,
                     selected_text: GetSysColor(COLOR_HIGHLIGHTTEXT),
                     contrast: true,
+                    transparency: false,
                 };
             }
 
-            let mut light = 1u32;
-            let mut size = size_of::<u32>() as u32;
-            let status = RegGetValueW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                w!("AppsUseLightTheme"),
-                RRF_RT_REG_DWORD,
-                null_mut(),
-                (&raw mut light).cast(),
-                &mut size,
-            );
+            let preference = |name| {
+                let mut value = 1u32;
+                let mut size = size_of::<u32>() as u32;
+                let status = RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                    name,
+                    RRF_RT_REG_DWORD,
+                    null_mut(),
+                    (&raw mut value).cast(),
+                    &mut size,
+                );
+                status != 0 || value != 0
+            };
             let mut argb = 0u32;
             let mut opaque = 0;
             let color = if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
@@ -133,7 +139,9 @@ impl Theme {
             } else {
                 rgb(0, 120, 212)
             };
-            Self::standard(status == 0 && light == 0, color)
+            let mut theme = Self::standard(!preference(w!("AppsUseLightTheme")), color);
+            theme.transparency = preference(w!("EnableTransparency"));
+            theme
         }
     }
 }

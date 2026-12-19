@@ -6,6 +6,8 @@ On Windows x64, the same prefix search covers copied text and words recognized i
 
 The palette follows Windows app mode, accent color and contrast themes. It updates when Windows changes these settings.
 
+The palette uses the Windows 11 Desktop Acrylic backdrop when transparency effects are enabled. Klip uses solid theme colors with contrast themes, when transparency is off, and on older Windows versions.
+
 ![Klip showing synthetic history](docs/palette.png)
 
 ## Start
@@ -13,7 +15,9 @@ The palette follows Windows app mode, accent color and contrast themes. It updat
 1. Open `klip.exe`. The first launch asks whether to save clipboard history for this profile. Choosing **No** exits without starting capture.
 2. Choose **Yes** and look for the green K in the notification area, possibly under hidden icons. Klip saves new copies while it runs. Copy text in another app, then press **Ctrl+Shift+V**.
 3. Type part of a word. For example, `conn res` finds `connection reset`. Search uses up to 16 word prefixes and ranks matches across them. Punctuation separates words. The empty query shows the latest 50 entries with pins first.
-4. Right-click the tray icon to pause, resume, view skipped-copy counts, clear unpinned history or quit. Pause lasts until resume or exit. Klip does not install itself at startup.
+4. Right-click the tray icon to pause, resume, view skipped-copy counts, clear unpinned history or quit. Pause lasts until resume or exit.
+
+To launch Klip each time you sign in to Windows, right-click the tray icon and select **Run at startup**. The option starts off. Select it again to turn off startup. If you move the executable, turn the option off and back on from its new location.
 
 ## Search a screenshot
 

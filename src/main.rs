@@ -6,6 +6,7 @@ mod screenshots;
 mod shell;
 #[cfg(test)]
 mod smoke;
+mod startup;
 mod theme;
 mod view;
 mod worker;
@@ -78,7 +79,12 @@ impl App {
             ShowWindow(self.shell.hwnd, SW_HIDE);
             SetWindowTextW(self.shell.edit, w!(""));
         }
-        view(|v| *v = Default::default());
+        view(|v| {
+            *v = view::View {
+                acrylic: v.acrylic,
+                ..Default::default()
+            }
+        });
     }
     fn search(&mut self, reset: bool) {
         if !self.visible {
@@ -334,6 +340,18 @@ impl App {
                 self.shell.configure(&self.profile.root);
                 self.shell.tray(false);
             }
+            STARTUP => match startup::toggle(self.shell.portable) {
+                Ok(true) => self
+                    .shell
+                    .notice("Klip will start when you sign in to Windows."),
+                Ok(false) => self.shell.notice("Klip startup is turned off."),
+                Err(err) => {
+                    dialog(
+                        &format!("Could not change Klip startup.\n\n{err}"),
+                        MB_ICONWARNING,
+                    );
+                }
+            },
             STATUS => {
                 let status = if let Some(l) = &self.listener {
                     let s = &l.counts;
@@ -459,6 +477,7 @@ fn start() -> Result<()> {
     let profile = Profile::open(portable)?;
     let db = Writer::open(&profile.db)?;
     let mut shell = Shell::new()?;
+    shell.portable = portable;
     if !db.consented()? {
         let prompt = format!(
             "Enable local clipboard history?\n\nKlip saves copied text, screenshots, recognized text, file paths and source app names in plaintext at\n{}\n\nPasswords and other secrets may be saved if the source app does not opt out. Klip does not sync history. Use the tray icon to pause capture, clear history or quit.\n\nPress Ctrl+Shift+V to search. Click Yes to start capture on this and future launches for this profile.",

@@ -12,7 +12,7 @@ use std::{process::Command, time::Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 // Exercise the OS hotkey path without stealing a common keyboard shortcut.
-fn trigger(hwnd: HWND) -> Result<()> {
+pub(crate) fn trigger(hwnd: HWND) -> Result<()> {
     unsafe {
         ensure!(
             [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]

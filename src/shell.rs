@@ -11,8 +11,9 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
+        Graphics::Dwm::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -33,6 +34,7 @@ pub const RELOAD: u32 = 3;
 pub const CLEAR: u32 = 4;
 pub const STATUS: u32 = 5;
 pub const QUIT: u32 = 6;
+pub const STARTUP: u32 = 7;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -63,6 +65,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             WM_SETTINGCHANGE
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
+            | WM_DWMCOMPOSITIONCHANGED
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 PostMessageW(hwnd, THEME_CHANGED, 0, 0);
                 return DefWindowProcW(hwnd, message, wp, lp);
@@ -104,6 +107,7 @@ pub struct Shell {
     pub hwnd: HWND,
     pub edit: HWND,
     pub paused: bool,
+    pub portable: bool,
     font: HFONT,
     icons: [HICON; 2],
     binding: Option<(u32, u32)>,
@@ -166,12 +170,14 @@ impl Shell {
                 hwnd,
                 edit,
                 paused: false,
+                portable: false,
                 font: null_mut(),
                 icons: [view::icon(false), view::icon(true)],
                 binding: None,
                 hotkey_id: 1,
                 shortcut: String::new(),
             };
+            shell.apply_backdrop(theme::current());
             shell.position();
             Ok(shell)
         }
@@ -228,7 +234,11 @@ impl Shell {
     }
     pub fn refresh_theme(&mut self) {
         let colors = theme::Theme::system();
+        let backdrop_changed = self.apply_backdrop(colors);
         if theme::current() == colors {
+            if backdrop_changed {
+                self.refresh();
+            }
             return;
         }
         theme::set(colors);
@@ -253,6 +263,32 @@ impl Shell {
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
             );
         }
+    }
+    fn apply_backdrop(&self, colors: theme::Theme) -> bool {
+        let dark = i32::from(!colors.contrast && theme::luminance(colors.surface) < 0.5);
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            ..Default::default()
+        };
+        let acrylic = unsafe {
+            let set = |attribute, value: &i32| {
+                DwmSetWindowAttribute(self.hwnd, attribute as u32, (value as *const i32).cast(), 4)
+                    >= 0
+            };
+            set(DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
+            let acrylic = colors.transparency
+                && set(DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_TRANSIENTWINDOW)
+                && DwmExtendFrameIntoClientArea(self.hwnd, &margins) >= 0;
+            if !acrylic {
+                set(DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
+                DwmExtendFrameIntoClientArea(self.hwnd, &MARGINS::default());
+            }
+            // The system backdrop can be solid on a tool window. Set the native
+            // accent policy as well when Windows exposes the compatibility API.
+            apply_acrylic_accent(self.hwnd, acrylic, colors.surface);
+            acrylic
+        };
+        view(|v| std::mem::replace(&mut v.acrylic, acrylic) != acrylic)
     }
     pub fn query(&self) -> String {
         let mut buf = [0; 257];
@@ -340,6 +376,7 @@ impl Shell {
                     },
                 ),
                 (RELOAD, "Reload hotkey"),
+                (STARTUP, "Run at startup"),
                 (STATUS, "Capture status"),
                 (CLEAR, "Clear unpinned history…"),
                 (QUIT, "Quit Klip"),
@@ -347,7 +384,12 @@ impl Shell {
                 if id == CLEAR || id == QUIT {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
-                AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
+                let checked = if id == STARTUP && crate::startup::registered().unwrap_or(false) {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                AppendMenuW(menu, MF_STRING | checked, id as usize, wide(label).as_ptr());
             }
             let mut pt = POINT::default();
             GetCursorPos(&mut pt);
@@ -365,6 +407,53 @@ impl Shell {
             DestroyMenu(menu);
             id as u32
         }
+    }
+}
+
+fn apply_acrylic_accent(hwnd: HWND, enabled: bool, surface: u32) {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: i32,
+        flags: u32,
+        color: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct CompositionAttribute {
+        attribute: i32,
+        data: *const AccentPolicy,
+        size: usize,
+    }
+    type SetComposition = unsafe extern "system" fn(HWND, *const CompositionAttribute) -> i32;
+    const ACCENT_POLICY: i32 = 19;
+    const ACRYLIC_BLUR: i32 = 4;
+    const USE_TINT: u32 = 2;
+    unsafe {
+        let module = GetModuleHandleW(w!("user32.dll"));
+        if module.is_null() {
+            return;
+        }
+        let Some(address) =
+            GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast())
+        else {
+            return;
+        };
+        let set_composition =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetComposition>(address);
+        let policy = AccentPolicy {
+            state: if enabled { ACRYLIC_BLUR } else { 0 },
+            flags: if enabled { USE_TINT } else { 0 },
+            color: if enabled { 0xb0000000 | surface } else { 0 },
+            animation: 0,
+        };
+        set_composition(
+            hwnd,
+            &CompositionAttribute {
+                attribute: ACCENT_POLICY,
+                data: &policy,
+                size: size_of_val(&policy),
+            },
+        );
     }
 }
 

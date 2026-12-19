@@ -447,7 +447,7 @@ fn utf16(s: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod echo;
+pub(crate) mod echo;
 #[cfg(test)]
 mod live;
 

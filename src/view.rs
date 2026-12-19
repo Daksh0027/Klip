@@ -30,6 +30,7 @@ pub struct View {
     pub error: bool,
     pub dpi: i32,
     pub preview: Option<Preview>,
+    pub acrylic: bool,
 }
 
 thread_local! {static VIEW:RefCell<View>=RefCell::new(View::default());}
@@ -134,7 +135,9 @@ impl View {
         draw.fill(1, 1, WIDTH - 2, HEIGHT - 2, colors.surface);
         draw.fill(1, 52, WIDTH - 2, 1, colors.divider);
         draw.fill(1, 409, WIDTH - 2, 1, colors.divider);
-        draw.fill(1, 410, WIDTH - 2, 37, colors.footer);
+        if !self.acrylic || self.preview.is_some() {
+            draw.fill(1, 410, WIDTH - 2, 37, colors.footer);
+        }
         let small = font(13, false);
         let label = font(13, true);
         let normal = font(15, false);
@@ -431,13 +434,47 @@ pub fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &mut rect);
         let (w, h) = (rect.right, rect.bottom);
         let dc = CreateCompatibleDC(dest);
-        let bmp = CreateCompatibleBitmap(dest, w, h);
+        let acrylic = VIEW.with_borrow(|view| view.acrylic);
+        let mut pixels = null_mut();
+        let bmp = if acrylic {
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            CreateDIBSection(dest, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0)
+        } else {
+            CreateCompatibleBitmap(dest, w, h)
+        };
+        if dc.is_null() || bmp.is_null() {
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            EndPaint(hwnd, &ps);
+            return;
+        }
         let old = SelectObject(dc, bmp);
         SetMapMode(dc, MM_ANISOTROPIC);
         SetWindowExtEx(dc, WIDTH, HEIGHT, null_mut());
         SetViewportExtEx(dc, w, h, null_mut());
         SetBkMode(dc, TRANSPARENT as i32);
         VIEW.with_borrow(|v| v.render(dc));
+        if !pixels.is_null() {
+            GdiFlush();
+            let color = theme::current().surface.swap_bytes() >> 8;
+            let preview = VIEW.with_borrow(|v| v.preview.is_some());
+            // Clear the flat surface for DWM and preserve the text, controls and image pixels.
+            for pixel in
+                std::slice::from_raw_parts_mut(pixels.cast::<u32>(), (w as usize) * (h as usize))
+            {
+                let rgb = *pixel & 0x00ffffff;
+                *pixel = if rgb == color && !preview {
+                    0
+                } else {
+                    rgb | 0xff000000
+                };
+            }
+        }
         SetMapMode(dc, MM_TEXT);
         BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
