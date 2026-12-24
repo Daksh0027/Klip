@@ -29,6 +29,7 @@ pub struct View {
     pub list: bool,
     pub paused: bool,
     pub loading: bool,
+    pub searching_meaning: bool,
     pub error: bool,
     pub dpi: i32,
     pub preview: Option<Preview>,
@@ -111,6 +112,10 @@ fn age(ms: i64) -> String {
 }
 
 impl View {
+    pub fn clear_at(&self, x: i32, y: i32) -> bool {
+        let dpi = self.dpi.max(1);
+        (WIDTH - 88..WIDTH - 12).contains(&(x * 96 / dpi)) && (7..38).contains(&(y * 96 / dpi))
+    }
     pub fn selected_id(&self) -> Option<i64> {
         self.rows.get(self.selected).map(|r| r.id)
     }
@@ -195,8 +200,10 @@ impl View {
                 false,
             );
             if self.paused {
-                draw.text(395, 23, 123, "Capture paused", colors.muted, small, true);
+                draw.text(310, 23, 123, "Capture paused", colors.muted, small, true);
             }
+            draw.card(WIDTH - 88, 7, 76, 31, colors.footer);
+            draw.text(WIDTH - 80, 22, 61, "Clear…", colors.text, label, false);
             let title = if self.query.trim().is_empty() {
                 "Recent history"
             } else {
@@ -205,10 +212,20 @@ impl View {
             draw.text(20, 100, 210, title, colors.muted, label, false);
             if self.loading {
                 draw.text(215, 100, 115, "Searching…", colors.muted, small, false)
+            } else if self.searching_meaning {
+                draw.text(
+                    180,
+                    100,
+                    175,
+                    "Searching by meaning…",
+                    colors.muted,
+                    small,
+                    false,
+                );
             }
             draw.text(370, 100, 88, "Source", colors.muted, label, true);
             draw.text(466, 100, 52, "Copied", colors.muted, label, true);
-            if self.rows.is_empty() && !self.loading {
+            if self.rows.is_empty() && !self.loading && !self.searching_meaning {
                 let (heading, detail) = if self.error {
                     (
                         "History unavailable",

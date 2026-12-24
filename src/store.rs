@@ -9,7 +9,9 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_history.sql"),
     include_str!("../migrations/002_screenshots.sql"),
+    include_str!("../migrations/003_semantic_index.sql"),
 ];
+pub const EMBEDDING_DIM: usize = 384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -164,6 +166,31 @@ impl Writer {
         self.0.execute("DELETE FROM items WHERE id=?", [id])?;
         Ok(())
     }
+    pub fn clear(&self, include_pinned: bool) -> Result<()> {
+        self.0
+            .execute("DELETE FROM items WHERE ?1 OR pinned=0", [include_pinned])?;
+        Ok(())
+    }
+    pub fn save_embedding(
+        &self,
+        id: i64,
+        revision: i64,
+        model: &str,
+        vector: &[u8; EMBEDDING_DIM],
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO embeddings(item_id,model,vector)
+            SELECT id,?3,?4 FROM items WHERE id=?1 AND revision=?2",
+            params![id, revision, model, vector.as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE items SET emb_state=1 WHERE id=?1 AND revision=?2",
+            params![id, revision],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn used(&self, id: i64, paste: bool) -> Result<()> {
         self.0.execute(
             "UPDATE items SET last_used_at=?1,paste_requests=paste_requests+?2,
@@ -196,6 +223,22 @@ pub fn terms(input: &str) -> impl Iterator<Item = &str> {
 }
 
 pub struct Reader(Connection);
+
+fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    let text: String = row.get(2)?;
+    Ok(Hit {
+        id: row.get(0)?,
+        files: row.get::<_, i64>(1)? == 2,
+        screenshot: row.get::<_, i64>(1)? == 1,
+        ocr_state: row.get(6)?,
+        thumbnail: row.get(7)?,
+        preview: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        source: row.get(3)?,
+        seen: row.get(4)?,
+        pinned: row.get(5)?,
+    })
+}
+
 impl Reader {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(
@@ -245,6 +288,46 @@ impl Reader {
             )
             .optional()?)
     }
+    pub fn pending_embedding(&self) -> Result<Option<(i64, i64, String)>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT id,revision,substr(coalesce(text,ocr_text),1,8192)
+            FROM items WHERE emb_state=0
+            ORDER BY pinned DESC,last_seen_at DESC,id DESC LIMIT 1",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?)
+    }
+    pub fn scan_embeddings(
+        &self,
+        model: &str,
+        mut visit: impl FnMut(i64, &[u8]) -> bool,
+    ) -> Result<()> {
+        let mut stmt = self
+            .0
+            .prepare_cached("SELECT item_id,vector FROM embeddings WHERE model=?")?;
+        let mut rows = stmt.query([model])?;
+        while let Some(row) = rows.next()? {
+            if let rusqlite::types::ValueRef::Blob(vector) = row.get_ref(1)?
+                && !visit(row.get(0)?, vector)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub fn hit(&self, id: i64) -> Result<Option<Hit>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT id,kind,substr(coalesce(text,ocr_text,''),1,240),
+            source_exe,last_seen_at,pinned,ocr_state,thumb FROM items
+            LEFT JOIN screenshots ON item_id=id WHERE id=?",
+            )?
+            .query_row([id], hit)
+            .optional()?)
+    }
     pub fn search(&self, q: &str) -> Result<Vec<Hit>> {
         let recent = q.trim().is_empty();
         let expr = terms(q)
@@ -265,20 +348,7 @@ impl Reader {
              ORDER BY rank,pinned DESC,last_seen_at DESC,id DESC"
         };
         let mut stmt = self.0.prepare_cached(sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter((!recent).then_some(expr)), |r| {
-            let text: String = r.get(2)?;
-            Ok(Hit {
-                id: r.get(0)?,
-                files: r.get::<_, i64>(1)? == 2,
-                screenshot: r.get::<_, i64>(1)? == 1,
-                ocr_state: r.get(6)?,
-                thumbnail: r.get(7)?,
-                preview: text.split_whitespace().collect::<Vec<_>>().join(" "),
-                source: r.get(3)?,
-                seen: r.get(4)?,
-                pinned: r.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter((!recent).then_some(expr)), hit)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }

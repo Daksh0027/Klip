@@ -2,7 +2,7 @@
 
 Klip saves copied text, file paths and screenshots locally. Press **Ctrl+Shift+V**, type the beginning of a word, and press **Enter** to paste the selected result into the app you came from.
 
-On Windows x64, the same prefix search covers copied text and words recognized in screenshots.
+On Windows x64, prefix and semantic search cover copied text, file paths and words recognized in screenshots.
 
 The palette follows Windows app mode, accent color and contrast themes. It updates when Windows changes these settings.
 
@@ -17,6 +17,8 @@ The palette uses the Windows 11 Desktop Acrylic backdrop when transparency effec
 3. Type part of a word. For example, `conn res` finds `connection reset`. Search uses up to 16 word prefixes and ranks matches across them. Punctuation separates words. The empty query shows the latest 50 entries with pins first.
 4. Right-click the tray icon to pause, resume, view skipped-copy counts, clear unpinned history or quit. Pause lasts until resume or exit.
 
+Choose **Clear…** at the top of the palette to delete the full history, including pins, after confirmation. Choose **Clear unpinned history…** from the tray to retain pins. This clears Klip's saved items and search index. The current Windows clipboard stays available.
+
 To launch Klip each time you sign in to Windows, right-click the tray icon and select **Run at startup**. The option starts off. Select it again to turn off startup. If you move the executable, turn the option off and back on from its new location.
 
 To open Klip with **Win+V**, choose **Use Win+V for Klip** in the tray. It takes effect while Klip runs. Turn off the option to restore the Windows shortcut. If you already remapped Win+V in PowerToys, remove that mapping first. The palette opens near the text cursor when Windows reports its position and near the pointer otherwise.
@@ -26,6 +28,14 @@ To open Klip with **Win+V**, choose **Use Win+V for Klip** in the tray. It takes
 With Klip running, press **Win+Shift+S** and snip an area containing text. Make sure the screenshot is copied to your Windows clipboard. Open Klip and type a word from the snip. Large screenshots can take a moment to index.
 
 OCR runs locally using the Windows recognizer for your installed languages. If a row says **OCR unavailable**, check the OCR optional feature for your language under Windows **Settings → Time & language → Language & region**. Copy the screenshot again to retry after enabling it. Microsoft documents package identity as a requirement for supported desktop OCR. The unpackaged build was verified on Windows 11 build 26200. [Windows OCR documentation](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr)
+
+## Search by meaning
+
+Type a short phrase such as `doctor visit` to find a note about a physician appointment, or `socket error` to find a screenshot containing “Connection reset by peer.” Word matches appear first, followed by results from the local MiniLM model. The first search may take a moment and older history is indexed in the background. Good results depend on the wording and the model works best in English.
+
+The build uses the pinned quantized MiniLM model and tokenizer under `models\` beside the executable or in the Klip profile. Keep both files with the app. Inference uses the system ONNX Runtime on compatible Windows machines. Word search and OCR are available when the model or runtime is unavailable. Klip processes queries and history locally.
+
+To stage the model for a source build, run [the verified download script](experiments/fetch-probe.ps1). Copy `target/probes/model.onnx` and `target/probes/tokenizer.json` into the `models` directory beside the executable. Klip verifies these files on load.
 
 | Shortcut or action | Result |
 |---|---|

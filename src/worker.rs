@@ -1,4 +1,5 @@
 use crate::screenshots::{self, Snapshot};
+use crate::semantic;
 use anyhow::Result;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use klip::store::{Clip, Hit, Reader, Writer, now};
@@ -18,6 +19,8 @@ pub const FAILED: u32 = WM_APP + 2;
 pub const ANSWER: u32 = WM_APP + 3;
 pub const LOSS: u32 = WM_APP + 4;
 pub const OCR_UNAVAILABLE: u32 = WM_APP + 5;
+pub const SEMANTIC: u32 = WM_APP + 6;
+pub const MODEL_UNAVAILABLE: u32 = WM_APP + 7;
 #[derive(Copy, Clone)]
 pub struct Wake(pub isize);
 impl Wake {
@@ -40,7 +43,8 @@ pub enum Change {
     Pin(i64),
     Delete(i64),
     Used(i64, bool),
-    Clear,
+    Clear { include_pinned: bool, at: i64 },
+    Embedding(i64, i64, Box<semantic::Vector>, Sender<bool>),
     Stop,
 }
 pub enum Request {
@@ -67,6 +71,7 @@ pub struct Workers {
     pub answers: Arc<Latest<Answer>>,
     writer: Option<thread::JoinHandle<()>>,
     reader: Option<thread::JoinHandle<()>>,
+    pub semantic: Option<SemanticWorker>,
 }
 
 // Each direction has one producer. Replace a stale queued request or result
@@ -89,10 +94,129 @@ impl<T> Latest<T> {
     }
 }
 
+type SemanticQuery = Option<(u64, String)>;
+type SemanticResult = (u64, Vec<Hit>);
+
+pub struct SemanticWorker {
+    requests: Arc<Latest<SemanticQuery>>,
+    pub answers: Arc<Latest<SemanticResult>>,
+    stop: Sender<()>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl SemanticWorker {
+    fn start(
+        db: Reader,
+        assets: std::path::PathBuf,
+        writer: Sender<Change>,
+        wake: Wake,
+    ) -> Result<Self> {
+        let requests = Arc::new(Latest::new());
+        let answers = Arc::new(Latest::new());
+        let input = requests.clone();
+        let output = answers.clone();
+        let (stop, done) = bounded(1);
+        let join = thread::Builder::new()
+            .name("semantic".into())
+            .spawn(move || semantic_loop(db, &assets, &input, &output, done, writer, wake))?;
+        Ok(Self {
+            requests,
+            answers,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    pub fn request(&self, query: SemanticQuery) {
+        self.requests.replace(query);
+    }
+}
+
+impl Drop for SemanticWorker {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn semantic_loop(
+    db: Reader,
+    assets: &Path,
+    input: &Latest<SemanticQuery>,
+    output: &Latest<SemanticResult>,
+    stop: Receiver<()>,
+    writer: Sender<Change>,
+    wake: Wake,
+) {
+    let mut engine = None;
+    let mut last_used = Instant::now();
+    let mut notified = false;
+    let mut indexed = false;
+    let mut wait = Duration::from_millis(150);
+    loop {
+        crossbeam_channel::select_biased! {
+            recv(stop) -> _ => return,
+            recv(input.receive) -> request => {
+                let Ok(Some((generation,query)))=request else{continue};
+                let rows=(||->Result<_>{
+                    let model=load_engine(&mut engine,assets)?;
+                    last_used=Instant::now();
+                    let embedding=model.embed(&query)?;
+                    semantic::matches(&db,&embedding,||!input.receive.is_empty())
+                })();
+                if rows.is_err() && !notified {wake.post(MODEL_UNAVAILABLE);notified=true;}
+                if input.receive.is_empty(){
+                    output.replace((generation,rows.unwrap_or_default()));
+                    wake.post(SEMANTIC);
+                }
+            }
+            default(wait) => {
+                wait=Duration::from_secs(1);
+                let Ok(Some((id,revision,text)))=db.pending_embedding() else {
+                    if std::mem::take(&mut indexed) {wake.post(CHANGED);}
+                    if last_used.elapsed()>=Duration::from_secs(60){engine=None;}
+                    continue
+                };
+                let vector=load_engine(&mut engine,assets).and_then(|model|model.embed(&text));
+                let Ok(vector)=vector else {
+                    if !notified {wake.post(MODEL_UNAVAILABLE);notified=true;}
+                    wait=Duration::from_secs(15);
+                    continue
+                };
+                last_used=Instant::now();
+                let (ack,saved)=bounded(1);
+                crossbeam_channel::select_biased! {
+                    recv(stop) -> _ => return,
+                    send(writer, Change::Embedding(id,revision,Box::new(vector),ack)) -> result => {
+                        if result.is_err(){return}
+                    }
+                }
+                if saved.recv().unwrap_or(false) {
+                    indexed=true;
+                    wait=Duration::from_millis(20);
+                }
+            }
+        }
+    }
+}
+
+fn load_engine<'a>(
+    engine: &'a mut Option<semantic::Engine>,
+    assets: &Path,
+) -> Result<&'a mut semantic::Engine> {
+    if engine.is_none() {
+        *engine = Some(semantic::Engine::open(assets)?);
+    }
+    Ok(engine.as_mut().unwrap())
+}
+
 fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
     let mut last_prune = Instant::now();
     let mut dirty = true;
     let mut writes = 0;
+    let mut cleared_through = i64::MIN;
     if db.prune(now()).is_err() {
         wake.post(FAILED);
     }
@@ -107,13 +231,20 @@ fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
             Err(RecvTimeoutError::Timeout) => None,
         };
         if let Some(job) = job {
-            let visible = !matches!(job, Change::Used(..));
+            let visible = !matches!(job, Change::Used(..) | Change::Embedding(..));
             let result = match job {
                 Change::Capture(item, t) => {
+                    if t <= cleared_through {
+                        continue;
+                    }
                     writes += 1;
                     db.add(&item, t)
                 }
                 Change::Screenshot(image, source, time, ack) => {
+                    if time <= cleared_through {
+                        let _ = ack.send(false);
+                        continue;
+                    }
                     writes += 1;
                     let result = db.add_screenshot(
                         &image.hash,
@@ -133,9 +264,13 @@ fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
                 Change::Pin(id) => db.pin(id),
                 Change::Delete(id) => db.delete(id),
                 Change::Used(id, paste) => db.used(id, paste),
-                Change::Clear => {
-                    db.0.execute_batch("DELETE FROM items WHERE pinned=0")
-                        .map_err(Into::into)
+                Change::Clear { include_pinned, at } => {
+                    db.clear(include_pinned).map(|()| cleared_through = at)
+                }
+                Change::Embedding(id, revision, vector, ack) => {
+                    let result = db.save_embedding(id, revision, semantic::MODEL, &vector);
+                    let _ = ack.send(result.is_ok());
+                    result
                 }
                 Change::Stop => break,
             };
@@ -282,7 +417,18 @@ impl Workers {
         let image_worker = thread::Builder::new()
             .name("screenshots".into())
             .spawn(move || image_loop(ocr_read, incoming, stop, image_writer, wake))?;
+        let semantic = if let Some(assets) = path.parent().and_then(semantic::find_assets) {
+            Some(SemanticWorker::start(
+                Reader::open(path)?,
+                assets,
+                write.clone(),
+                wake,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
+            semantic,
             write,
             images,
             stop_images,
@@ -300,6 +446,7 @@ impl Workers {
 
 impl Drop for Workers {
     fn drop(&mut self) {
+        self.semantic.take();
         let _ = self.stop_images.try_send(());
         if let Some(handle) = self.image_worker.take() {
             let _ = handle.join();

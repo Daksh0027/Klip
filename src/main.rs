@@ -3,6 +3,7 @@
 mod clipboard;
 mod paste;
 mod screenshots;
+mod semantic;
 mod shell;
 #[cfg(test)]
 mod smoke;
@@ -73,6 +74,9 @@ impl App {
         }
     }
     fn hide(&mut self) {
+        if let Some(worker) = &self.workers.semantic {
+            worker.request(None);
+        }
         self.visible = false;
         self.generation += 1;
         self.fetching = None;
@@ -104,10 +108,14 @@ impl App {
             }
             v.error = false;
             v.loading = true;
+            v.searching_meaning = false;
             v.query.clone_from(&query);
         });
         self.workers
             .request(Request::Search(self.generation, query));
+        if let Some(worker) = &self.workers.semantic {
+            worker.request(None);
+        }
         self.shell.refresh();
     }
     fn change(&self, change: Change) {
@@ -159,6 +167,10 @@ impl App {
         }
         match reply {
             Answer::Results(n, rows) if n == self.generation => {
+                let query = self.shell.query();
+                let semantic = self.workers.semantic.as_ref().filter(|_| {
+                    query.trim().chars().count() >= 3 && query.chars().any(char::is_alphanumeric)
+                });
                 view(|v| {
                     let id = v.selected_id();
                     v.rows = rows;
@@ -169,8 +181,12 @@ impl App {
                         .unwrap_or(v.selected);
                     v.select(i);
                     v.loading = false;
+                    v.searching_meaning = semantic.is_some();
                 });
                 self.shell.refresh();
+                if let Some(worker) = semantic {
+                    worker.request(Some((n, query)));
+                }
             }
             Answer::Content(n, id, content) if n == self.generation => {
                 let Some(copy) = self.fetching.take() else {
@@ -235,11 +251,85 @@ impl App {
                 view(|v| {
                     v.rows.clear();
                     v.loading = false;
+                    v.searching_meaning = false;
                     v.error = true;
                 });
                 self.shell.refresh();
             }
             _ => {}
+        }
+    }
+    fn semantic_answer(&self) {
+        let Some((generation, rows)) = self
+            .workers
+            .semantic
+            .as_ref()
+            .and_then(|worker| worker.answers.take())
+        else {
+            return;
+        };
+        if !self.visible || generation != self.generation {
+            return;
+        }
+        view(|v| {
+            v.searching_meaning = false;
+            if !rows.is_empty() {
+                let selection = (v.selected > 0).then(|| v.selected_id()).flatten();
+                v.rows = semantic::merge(std::mem::take(&mut v.rows), rows, &v.query);
+                v.select(
+                    selection
+                        .and_then(|id| v.rows.iter().position(|hit| hit.id == id))
+                        .unwrap_or(0),
+                );
+            }
+        });
+        self.shell.refresh();
+    }
+    fn clear_history(&mut self, include_pinned: bool) {
+        let text = if include_pinned {
+            "Delete all Klip history, including pinned items? This cannot be undone."
+        } else {
+            "Delete all unpinned Klip history? Pinned items will be kept. This cannot be undone."
+        };
+        let confirmed = unsafe {
+            MessageBoxW(
+                if self.visible {
+                    self.shell.hwnd
+                } else {
+                    null_mut()
+                },
+                wide(text).as_ptr(),
+                w!("Clear Klip history"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST,
+            )
+        } == IDYES;
+        if confirmed
+            && self
+                .workers
+                .write
+                .try_send(Change::Clear {
+                    include_pinned,
+                    at: klip::store::now(),
+                })
+                .is_ok()
+        {
+            if self.visible {
+                self.generation += 1;
+                self.fetching = None;
+                if let Some(worker) = &self.workers.semantic {
+                    worker.request(None);
+                }
+                view(|v| {
+                    v.rows.clear();
+                    v.select(0);
+                    v.searching_meaning = false;
+                    v.loading = true;
+                });
+                self.shell.refresh();
+            }
+        } else if confirmed {
+            self.shell
+                .notice("History is busy. Wait briefly and try again.");
         }
     }
     fn attempt(&mut self) {
@@ -348,15 +438,8 @@ impl App {
                 view(|v| v.paused = self.shell.paused);
                 self.shell.refresh();
             }
-            CLEAR => {
-                if dialog(
-                    "Delete every unpinned item from Klip? This cannot be undone. The Windows clipboard is unaffected.",
-                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                ) == IDYES
-                {
-                    self.change(Change::Clear);
-                }
-            }
+            CLEAR => self.clear_history(false),
+            CLEAR_ALL => self.clear_history(true),
             RELOAD => {
                 self.shell.configure(&self.profile.root);
                 self.shell.tray(false);
@@ -453,6 +536,10 @@ impl App {
                 }
                 CLICK if self.visible => {
                     if view(|v|v.preview.is_some()){continue}
+                    if view(|v|v.clear_at(msg.lParam as i16 as i32,(msg.lParam >> 16) as i16 as i32)){
+                        self.clear_history(true);
+                        continue
+                    }
                     if let Some(row) = view(|v| v.row_at((msg.lParam >> 16) as i16 as i32)) {
                         view(|v| v.select(row));
                         self.choose(unsafe { GetKeyState(VK_CONTROL as i32) } < 0);
@@ -470,8 +557,13 @@ impl App {
                 }
                 CHANGED => self.search(false),
                 ANSWER => self.answer(),
+                SEMANTIC => self.semantic_answer(),
+                MODEL_UNAVAILABLE => self.shell.notice("Semantic search is unavailable. Word search is still active."),
                 OCR_UNAVAILABLE => self.shell.notice("Windows OCR is unavailable. Screenshots are still saved. Check the Windows OCR language settings."),
                 FAILED | LOSS => {
+                    if msg.message==FAILED {
+                        self.search(false);
+                    }
                     if self
                         .last_error
                         .is_none_or(|t| t.elapsed() > Duration::from_secs(30))

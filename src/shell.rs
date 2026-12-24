@@ -36,6 +36,7 @@ pub const STATUS: u32 = 5;
 pub const QUIT: u32 = 6;
 pub const STARTUP: u32 = 7;
 pub const WIN_V: u32 = 8;
+pub const CLEAR_ALL: u32 = 9;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -427,6 +428,7 @@ impl Shell {
                 (STARTUP, "Run at startup"),
                 (STATUS, "Capture status"),
                 (CLEAR, "Clear unpinned history…"),
+                (CLEAR_ALL, "Clear all history…"),
                 (QUIT, "Quit Klip"),
             ] {
                 if id == CLEAR || id == QUIT {

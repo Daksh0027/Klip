@@ -1,4 +1,31 @@
 use anyhow::Result;
+
+#[test]
+fn clearing_keeps_pins_only_when_requested() -> Result<()> {
+    use klip::store::{Clip, Kind, Reader, Writer, now};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("klip.db");
+    let writer = Writer::open(&path)?;
+    for text in ["pin this entry", "remove this entry"] {
+        writer.add(
+            &Clip {
+                kind: Kind::Text,
+                text: text.into(),
+                source: None,
+            },
+            now(),
+        )?;
+    }
+    let reader = Reader::open(&path)?;
+    let pinned = reader.search("pin")?[0].id;
+    writer.pin(pinned)?;
+    writer.clear(false)?;
+    assert_eq!(reader.search("")?.len(), 1);
+    assert_eq!(reader.search("")?[0].id, pinned);
+    writer.clear(true)?;
+    assert!(reader.search("entry")?.is_empty());
+    Ok(())
+}
 use klip::{
     config::{Profile, Settings},
     store::*,
