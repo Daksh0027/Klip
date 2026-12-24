@@ -12,8 +12,11 @@ use std::{
 };
 use tokenizers::{Tokenizer, TruncationParams};
 
+#[cfg(test)]
+mod audit;
+
 pub const MODEL: &str = "minilm-l6-v2-int8-751bff3-256-v1";
-pub type Vector = [u8; EMBEDDING_DIM];
+pub type Vector = klip::store::Embedding;
 static ENVIRONMENT: OnceLock<std::result::Result<ort::environment::Environment, String>> =
     OnceLock::new();
 
@@ -78,7 +81,7 @@ impl Engine {
             }))
             .map_err(anyhow::Error::msg)?;
         let model = Session::builder(runtime()?)?
-            .with_intra_threads(2)
+            .with_intra_threads(std::thread::available_parallelism().map_or(2, |n| n.get().min(4)))
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .with_inter_threads(1)
             .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -89,73 +92,223 @@ impl Engine {
     }
 
     pub fn embed(&mut self, text: &str) -> Result<Vector> {
-        let input = self
-            .tokenizer
-            .encode(text, true)
-            .map_err(anyhow::Error::msg)?;
-        let len = input.len();
-        let tensor = |v: &[u32]| {
-            Tensor::from_array((
-                [1, len],
-                v.iter().copied().map(i64::from).collect::<Vec<_>>(),
-            ))
+        Ok(self.embed_batch([text])?.remove(0))
+    }
+
+    pub fn embed_batch<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<Vector>> {
+        let mut encoded = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                Ok((
+                    i,
+                    self.tokenizer
+                        .encode(text, true)
+                        .map_err(anyhow::Error::msg)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut vectors = vec![[0; EMBEDDING_DIM]; encoded.len()];
+        // Group similarly sized inputs and bound padding and intermediate tensors.
+        encoded.sort_by_key(|(_, input)| input.len());
+        let mut start = 0;
+        while start < encoded.len() {
+            let mut end = start + 1;
+            let first_len = encoded[start].1.len();
+            while end < encoded.len()
+                && encoded[end].1.len() <= (first_len * 2).max(16)
+                && (end - start + 1) * encoded[end].1.len() <= 1024
+            {
+                end += 1;
+            }
+            self.run_batch(&encoded[start..end], &mut vectors)?;
+            start = end;
+        }
+        Ok(vectors)
+    }
+
+    fn run_batch(
+        &mut self,
+        batch: &[(usize, tokenizers::Encoding)],
+        vectors: &mut [Vector],
+    ) -> Result<()> {
+        let width = batch
+            .last()
+            .context("An empty batch reached inference")?
+            .1
+            .len();
+        let shape = [batch.len(), width];
+        let tensor = |field: fn(&tokenizers::Encoding) -> &[u32]| {
+            let mut values = vec![0_i64; batch.len() * width];
+            for ((_, input), row) in batch.iter().zip(values.chunks_exact_mut(width)) {
+                for (dst, src) in row.iter_mut().zip(field(input)) {
+                    *dst = i64::from(*src);
+                }
+            }
+            Tensor::from_array((shape, values))
         };
         let output = self.model.run(ort::inputs! {
-            "input_ids"=>tensor(input.get_ids())?,
-            "attention_mask"=>tensor(input.get_attention_mask())?,
-            "token_type_ids"=>tensor(input.get_type_ids())?
+            "input_ids"=>tensor(tokenizers::Encoding::get_ids)?,
+            "attention_mask"=>tensor(tokenizers::Encoding::get_attention_mask)?,
+            "token_type_ids"=>tensor(tokenizers::Encoding::get_type_ids)?
         })?;
         let (_, values) = output
             .get("last_hidden_state")
             .context("Missing model output")?
             .try_extract_tensor::<f32>()?;
         ensure!(
-            values.len() == len * EMBEDDING_DIM,
+            values.len() == batch.len() * width * EMBEDDING_DIM,
             "Unexpected embedding shape"
         );
-        let mut sum = [0.0f32; EMBEDDING_DIM];
-        for row in values.chunks_exact(EMBEDDING_DIM) {
-            for (dst, value) in sum.iter_mut().zip(row) {
-                *dst += value;
+        for ((index, input), sequence) in
+            batch.iter().zip(values.chunks_exact(width * EMBEDDING_DIM))
+        {
+            let mut sum = [0.0f32; EMBEDDING_DIM];
+            for row in sequence.chunks_exact(EMBEDDING_DIM).take(input.len()) {
+                for (dst, value) in sum.iter_mut().zip(row) {
+                    *dst += value;
+                }
             }
+            let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
+            ensure!(norm.is_finite() && norm > 0.0, "Invalid embedding");
+            vectors[*index] = sum.map(|value| (value / norm * 127.0).round() as i8 as u8);
         }
-        let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
-        ensure!(norm.is_finite() && norm > 0.0, "Invalid embedding");
-        Ok(sum.map(|value| (value / norm * 127.0).round() as i8 as u8))
+        Ok(())
     }
 }
 
-pub fn matches(db: &Reader, query: &Vector, cancelled: impl Fn() -> bool) -> Result<Vec<Hit>> {
-    const LIMIT: usize = 24;
-    const MIN_SCORE: i32 = 5_800; // Approximately 0.36 cosine similarity for normalized int8 vectors.
-    let mut top = BinaryHeap::with_capacity(LIMIT + 1);
-    db.scan_embeddings(MODEL, |id, value| {
-        if cancelled() {
-            return false;
-        }
-        if value.len() != EMBEDDING_DIM {
-            return true;
-        }
-        let score = query
-            .iter()
-            .zip(value)
-            .map(|(&a, &b)| i32::from(a as i8) * i32::from(b as i8))
-            .sum::<i32>();
-        if score >= MIN_SCORE {
-            top.push(Reverse((score, id)));
-            if top.len() > LIMIT {
-                top.pop();
+#[derive(Default)]
+pub struct VectorCache {
+    version: Option<i64>,
+    entries: Vec<(i64, Vector)>,
+}
+
+impl VectorCache {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn matches(
+        &mut self,
+        db: &Reader,
+        query: &Vector,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<Hit>> {
+        const MAX_CACHE: usize = 100_000;
+        let version = db.data_version()?;
+        let mut top = BestMatches::new(query);
+        if self.version != Some(version) {
+            self.entries.clear();
+            self.version = None;
+            let mut visited = 0;
+            db.scan_embeddings(MODEL, |id, bytes| {
+                visited += 1;
+                if visited % 128 == 0 && cancelled() {
+                    return false;
+                }
+                if let Ok(vector) = <&Vector>::try_from(bytes) {
+                    if self.entries.len() < MAX_CACHE {
+                        self.entries.push((id, *vector));
+                    }
+                    top.consider(id, vector);
+                }
+                true
+            })?;
+            if !cancelled() && visited <= MAX_CACHE {
+                self.version = Some(version);
+            } else {
+                self.clear();
+            }
+        } else {
+            for (i, (id, vector)) in self.entries.iter().enumerate() {
+                if i % 128 == 0 && cancelled() {
+                    return Ok(Vec::new());
+                }
+                top.consider(*id, vector);
             }
         }
-        true
-    })?;
-    if cancelled() {
-        return Ok(Vec::new());
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        top.finish(db)
     }
-    top.into_sorted_vec()
-        .into_iter()
-        .filter_map(|Reverse((_, id))| db.hit(id).transpose())
-        .collect()
+}
+
+#[cfg(test)]
+pub fn matches(db: &Reader, query: &Vector, cancelled: impl Fn() -> bool) -> Result<Vec<Hit>> {
+    VectorCache::default().matches(db, query, cancelled)
+}
+
+struct BestMatches<'a> {
+    query: &'a Vector,
+    items: BinaryHeap<Reverse<(i32, i64)>>,
+    dot: unsafe fn(&Vector, &Vector) -> i32,
+}
+
+impl<'a> BestMatches<'a> {
+    fn new(query: &'a Vector) -> Self {
+        let dot = if std::is_x86_feature_detected!("avx2") {
+            dot_avx2
+        } else {
+            dot_scalar
+        };
+        Self {
+            query,
+            items: BinaryHeap::with_capacity(24),
+            dot,
+        }
+    }
+    fn consider(&mut self, id: i64, vector: &Vector) {
+        const LIMIT: usize = 24;
+        const MIN_SCORE: i32 = 5_800;
+        // The AVX2 implementation is selected only after a runtime feature check.
+        let score = unsafe { (self.dot)(self.query, vector) };
+        if score < MIN_SCORE {
+            return;
+        }
+        let candidate = (score, id);
+        if self.items.len() < LIMIT {
+            self.items.push(Reverse(candidate));
+        } else if let Some(mut lowest) = self.items.peek_mut()
+            && candidate > lowest.0
+        {
+            *lowest = Reverse(candidate);
+        }
+    }
+    fn finish(self, db: &Reader) -> Result<Vec<Hit>> {
+        self.items
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|Reverse((_, id))| db.hit(id).transpose())
+            .collect()
+    }
+}
+
+fn dot_scalar(left: &Vector, right: &Vector) -> i32 {
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| i32::from(a as i8) * i32::from(b as i8))
+        .sum()
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn dot_avx2(left: &Vector, right: &Vector) -> i32 {
+    use std::arch::x86_64::*;
+    let mut total = _mm256_setzero_si256();
+    // Each load reads one complete 16-byte chunk of the fixed-size vector.
+    for (a, b) in left.chunks_exact(16).zip(right.chunks_exact(16)) {
+        let a = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(a.as_ptr().cast()) });
+        let b = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(b.as_ptr().cast()) });
+        total = _mm256_add_epi32(total, _mm256_madd_epi16(a, b));
+    }
+    let mut lanes = [0; 8];
+    unsafe {
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), total);
+    }
+    lanes.into_iter().sum()
 }
 
 pub fn merge(lexical: Vec<Hit>, semantic: Vec<Hit>, query: &str) -> Vec<Hit> {
@@ -194,6 +347,54 @@ mod tests {
         fs, thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn vector_cache_tracks_deletions_and_signed_scoring() -> Result<()> {
+        let test = std::array::from_fn(|i| i as u8);
+        let reverse = std::array::from_fn(|i| 255_u8.wrapping_sub(i as u8));
+        if std::is_x86_feature_detected!("avx2") {
+            assert_eq!(
+                unsafe { dot_avx2(&test, &reverse) },
+                dot_scalar(&test, &reverse)
+            );
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("cache.db");
+        let writer = Writer::open(&path)?;
+        writer.add(
+            &Clip {
+                kind: Kind::Text,
+                text: "cached match".into(),
+                source: None,
+            },
+            now(),
+        )?;
+        let reader = Reader::open(&path)?;
+        let (id, revision, _) = reader.pending_embedding()?.unwrap();
+        let mut vector = [0; EMBEDDING_DIM];
+        vector[12] = 127;
+        writer.save_embedding(id, revision, MODEL, &vector)?;
+        let mut cache = VectorCache::default();
+        for _ in 0..2 {
+            assert_eq!(cache.matches(&reader, &vector, || false)?[0].id, id);
+        }
+        writer.delete(id)?;
+        assert!(cache.matches(&reader, &vector, || false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned MiniLM assets and Windows ONNX Runtime"]
+    fn batched_model_preserves_single_item_vectors_with_padding() -> Result<()> {
+        let mut engine = Engine::open(Path::new("target/probes"))?;
+        let sample = ["doctor visit", "connection reset by the peer during deploy"];
+        let batch = engine.embed_batch(sample)?;
+        for (text, batched) in sample.into_iter().zip(batch) {
+            let single = engine.embed(text)?;
+            assert!(dot_scalar(&single, &batched) > 15_000);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the pinned local MiniLM assets and Windows ONNX Runtime"]

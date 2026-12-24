@@ -12,6 +12,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/003_semantic_index.sql"),
 ];
 pub const EMBEDDING_DIM: usize = 384;
+pub type Embedding = [u8; EMBEDDING_DIM];
+pub type EmbeddingJob = (i64, i64, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -178,16 +180,26 @@ impl Writer {
         model: &str,
         vector: &[u8; EMBEDDING_DIM],
     ) -> Result<()> {
+        self.save_embeddings(model, [(id, revision, vector)])
+    }
+    pub fn save_embeddings<'a>(
+        &self,
+        model: &str,
+        entries: impl IntoIterator<Item = (i64, i64, &'a Embedding)>,
+    ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO embeddings(item_id,model,vector)
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO embeddings(item_id,model,vector)
             SELECT id,?3,?4 FROM items WHERE id=?1 AND revision=?2",
-            params![id, revision, model, vector.as_slice()],
-        )?;
-        tx.execute(
-            "UPDATE items SET emb_state=1 WHERE id=?1 AND revision=?2",
-            params![id, revision],
-        )?;
+            )?;
+            let mut update =
+                tx.prepare_cached("UPDATE items SET emb_state=1 WHERE id=?1 AND revision=?2")?;
+            for (id, revision, vector) in entries {
+                insert.execute(params![id, revision, model, vector.as_slice()])?;
+                update.execute(params![id, revision])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -289,15 +301,22 @@ impl Reader {
             .optional()?)
     }
     pub fn pending_embedding(&self) -> Result<Option<(i64, i64, String)>> {
+        Ok(self.pending_embeddings(1)?.pop())
+    }
+    pub fn pending_embeddings(&self, limit: u32) -> Result<Vec<EmbeddingJob>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT id,revision,substr(coalesce(text,ocr_text),1,8192)
+            FROM items WHERE emb_state=0
+            ORDER BY pinned DESC,last_seen_at DESC,id DESC LIMIT ?",
+        )?;
+        let rows =
+            statement.query_map([limit], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn data_version(&self) -> Result<i64> {
         Ok(self
             .0
-            .prepare_cached(
-                "SELECT id,revision,substr(coalesce(text,ocr_text),1,8192)
-            FROM items WHERE emb_state=0
-            ORDER BY pinned DESC,last_seen_at DESC,id DESC LIMIT 1",
-            )?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?)
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
     pub fn scan_embeddings(
         &self,
@@ -330,10 +349,22 @@ impl Reader {
     }
     pub fn search(&self, q: &str) -> Result<Vec<Hit>> {
         let recent = q.trim().is_empty();
-        let expr = terms(q)
-            .map(|s| format!("\"{s}\"*"))
-            .collect::<Vec<_>>()
-            .join(" OR ");
+        let words: Vec<_> = terms(q).collect();
+        let significant: Vec<_> = words
+            .iter()
+            .copied()
+            .filter(|term| !is_query_stop_word(term))
+            .collect();
+        let phrase = format!("\"{}\"", words.join(" "));
+        let expr = if q.trim().chars().any(char::is_whitespace) && !significant.is_empty() {
+            significant
+        } else {
+            words
+        }
+        .into_iter()
+        .map(|s| format!("\"{s}\"*"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
         if !recent && expr.is_empty() {
             return Ok(vec![]);
         }
@@ -341,16 +372,57 @@ impl Reader {
             "SELECT id,kind,substr(coalesce(text,ocr_text,''),1,240),source_exe,last_seen_at,pinned,ocr_state,thumb
              FROM items LEFT JOIN screenshots ON item_id=id ORDER BY pinned DESC,last_seen_at DESC,id DESC LIMIT 50"
         } else {
-            "WITH candidates AS MATERIALIZED (
-                SELECT rowid AS matched,rank FROM items_fts WHERE items_fts MATCH ? ORDER BY rank LIMIT 200
-             ) SELECT id,kind,substr(coalesce(text,ocr_text,''),1,240),source_exe,last_seen_at,pinned,ocr_state,thumb
+            "WITH prefixes AS MATERIALIZED (
+                SELECT rowid AS matched FROM items_fts WHERE items_fts MATCH ?1 ORDER BY rowid DESC LIMIT 240
+             ), literals AS MATERIALIZED (
+                SELECT rowid AS matched FROM items_fts WHERE items_fts MATCH ?3 ORDER BY rowid DESC LIMIT 48
+             ), candidates AS (SELECT matched FROM prefixes UNION SELECT matched FROM literals)
+             SELECT id,kind,substr(coalesce(text,ocr_text,''),1,240),source_exe,last_seen_at,pinned,ocr_state,thumb
              FROM candidates JOIN items ON id=matched LEFT JOIN screenshots ON item_id=id
-             ORDER BY rank,pinned DESC,last_seen_at DESC,id DESC"
+             ORDER BY id IN (SELECT matched FROM literals) DESC,
+                      instr(lower(substr(coalesce(text,ocr_text,''),1,4096)), lower(?2))=0,
+                      pinned DESC,last_seen_at DESC,id DESC LIMIT 200"
         };
         let mut stmt = self.0.prepare_cached(sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter((!recent).then_some(expr)), hit)?;
+        let mut bindings = Vec::new();
+        if !recent {
+            bindings.extend([expr.as_str(), q.trim(), phrase.as_str()]);
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(bindings), hit)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+fn is_query_stop_word(term: &str) -> bool {
+    matches!(
+        term.to_ascii_lowercase().as_str(),
+        "a" | "an"
+            | "and"
+            | "are"
+            | "at"
+            | "be"
+            | "by"
+            | "for"
+            | "from"
+            | "how"
+            | "in"
+            | "is"
+            | "it"
+            | "of"
+            | "on"
+            | "or"
+            | "that"
+            | "the"
+            | "this"
+            | "to"
+            | "was"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "with"
+    )
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ pub enum Change {
     Delete(i64),
     Used(i64, bool),
     Clear { include_pinned: bool, at: i64 },
-    Embedding(i64, i64, Box<semantic::Vector>, Sender<bool>),
+    Embeddings(Vec<(i64, i64, semantic::Vector)>, Sender<bool>),
     Stop,
 }
 pub enum Request {
@@ -151,6 +151,8 @@ fn semantic_loop(
     wake: Wake,
 ) {
     let mut engine = None;
+    let mut vectors = semantic::VectorCache::default();
+    let mut last_search = Instant::now();
     let mut last_used = Instant::now();
     let mut notified = false;
     let mut indexed = false;
@@ -164,7 +166,8 @@ fn semantic_loop(
                     let model=load_engine(&mut engine,assets)?;
                     last_used=Instant::now();
                     let embedding=model.embed(&query)?;
-                    semantic::matches(&db,&embedding,||!input.receive.is_empty())
+                    last_search=Instant::now();
+                    vectors.matches(&db,&embedding,||!input.receive.is_empty())
                 })();
                 if rows.is_err() && !notified {wake.post(MODEL_UNAVAILABLE);notified=true;}
                 if input.receive.is_empty(){
@@ -174,28 +177,34 @@ fn semantic_loop(
             }
             default(wait) => {
                 wait=Duration::from_secs(1);
-                let Ok(Some((id,revision,text)))=db.pending_embedding() else {
+                if last_search.elapsed()>=Duration::from_secs(20){vectors.clear();}
+                let jobs=match db.pending_embeddings(32) {
+                    Ok(jobs)=>jobs,
+                    Err(_)=>{wake.post(FAILED);continue}
+                };
+                if jobs.is_empty() {
                     if std::mem::take(&mut indexed) {wake.post(CHANGED);}
                     if last_used.elapsed()>=Duration::from_secs(60){engine=None;}
                     continue
-                };
-                let vector=load_engine(&mut engine,assets).and_then(|model|model.embed(&text));
-                let Ok(vector)=vector else {
+                }
+                let vectors=load_engine(&mut engine,assets).and_then(|model|model.embed_batch(jobs.iter().map(|(_,_,text)|text.as_str())));
+                let Ok(vectors)=vectors else {
                     if !notified {wake.post(MODEL_UNAVAILABLE);notified=true;}
                     wait=Duration::from_secs(15);
                     continue
                 };
+                let batch=jobs.into_iter().zip(vectors).map(|((id,revision,_),vector)|(id,revision,vector)).collect();
                 last_used=Instant::now();
                 let (ack,saved)=bounded(1);
                 crossbeam_channel::select_biased! {
                     recv(stop) -> _ => return,
-                    send(writer, Change::Embedding(id,revision,Box::new(vector),ack)) -> result => {
+                    send(writer, Change::Embeddings(batch,ack)) -> result => {
                         if result.is_err(){return}
                     }
                 }
                 if saved.recv().unwrap_or(false) {
                     indexed=true;
-                    wait=Duration::from_millis(20);
+                    wait=Duration::ZERO;
                 }
             }
         }
@@ -231,7 +240,7 @@ fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
             Err(RecvTimeoutError::Timeout) => None,
         };
         if let Some(job) = job {
-            let visible = !matches!(job, Change::Used(..) | Change::Embedding(..));
+            let visible = !matches!(job, Change::Used(..) | Change::Embeddings(..));
             let result = match job {
                 Change::Capture(item, t) => {
                     if t <= cleared_through {
@@ -267,8 +276,13 @@ fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
                 Change::Clear { include_pinned, at } => {
                     db.clear(include_pinned).map(|()| cleared_through = at)
                 }
-                Change::Embedding(id, revision, vector, ack) => {
-                    let result = db.save_embedding(id, revision, semantic::MODEL, &vector);
+                Change::Embeddings(batch, ack) => {
+                    let result = db.save_embeddings(
+                        semantic::MODEL,
+                        batch
+                            .iter()
+                            .map(|(id, revision, vector)| (*id, *revision, vector)),
+                    );
                     let _ = ack.send(result.is_ok());
                     result
                 }

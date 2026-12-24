@@ -14,7 +14,7 @@ The palette uses the Windows 11 Desktop Acrylic backdrop when transparency effec
 
 1. Open `klip.exe`. The first launch asks whether to save clipboard history for this profile. Choosing **No** exits without starting capture.
 2. Choose **Yes** and look for the green K in the notification area, possibly under hidden icons. Klip saves new copies while it runs. Copy text in another app, then press **Ctrl+Shift+V**.
-3. Type part of a word. For example, `conn res` finds `connection reset`. Search uses up to 16 word prefixes and ranks matches across them. Punctuation separates words. The empty query shows the latest 50 entries with pins first.
+3. Type part of a word. For example, `conn res` finds `connection reset`. Keyword search matches the significant prefixes together. Exact phrases get priority, and broad prefixes show a bounded set of recent matches. The empty query shows the latest 50 entries with pins first.
 4. Right-click the tray icon to pause, resume, view skipped-copy counts, clear unpinned history or quit. Pause lasts until resume or exit.
 
 Choose **Clear…** at the top of the palette to delete the full history, including pins, after confirmation. Choose **Clear unpinned history…** from the tray to retain pins. This clears Klip's saved items and search index. The current Windows clipboard stays available.

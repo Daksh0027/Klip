@@ -1,6 +1,24 @@
 use anyhow::Result;
 
 #[test]
+fn prefix_search_keeps_old_literals_and_filters_common_words() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("prefix.db");
+    let writer = Writer::open(&path)?;
+    writer.add(&clip("keep exact phrase on file"), now())?;
+    writer.add(&clip("the invoice is attached"), now())?;
+    for i in 0..320 {
+        writer.add(&clip(&format!("keeper entry {i}")), now())?;
+    }
+    let read = Reader::open(&path)?;
+    assert_eq!(read.search("keep")?[0].preview, "keep exact phrase on file");
+    assert!(read.search("piano concert on Mars")?.is_empty());
+    assert!(read.search("how heavy is Saturn")?.is_empty());
+    assert_eq!(read.search("exact ph")?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn clearing_keeps_pins_only_when_requested() -> Result<()> {
     use klip::store::{Clip, Kind, Reader, Writer, now};
     let temp = tempfile::tempdir()?;
