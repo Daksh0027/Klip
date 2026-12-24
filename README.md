@@ -29,6 +29,8 @@ With Klip running, press **Win+Shift+S** and snip an area containing text. Make 
 
 OCR runs locally using the Windows recognizer for your installed languages. If a row says **OCR unavailable**, check the OCR optional feature for your language under Windows **Settings → Time & language → Language & region**. Copy the screenshot again to retry after enabling it. Microsoft documents package identity as a requirement for supported desktop OCR. The unpackaged build was verified on Windows 11 build 26200. [Windows OCR documentation](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr)
 
+To pause OCR, uncheck **Recognize text in screenshots** in the tray menu. Klip continues saving screenshots, and previously recognized text stays searchable. Klip resumes processing pending screenshots when you turn OCR back on. The setting persists across restarts.
+
 ## Search by meaning
 
 Type a short phrase such as `doctor visit` to find a note about a physician appointment, or `socket error` to find a screenshot containing “Connection reset by peer.” Word matches appear first, followed by results from the local MiniLM model. The first search may take a moment and older history is indexed in the background. Good results depend on the wording and the model works best in English.
@@ -36,6 +38,8 @@ Type a short phrase such as `doctor visit` to find a note about a physician appo
 The build uses the pinned quantized MiniLM model and tokenizer under `models\` beside the executable or in the Klip profile. Keep both files with the app. Inference uses the system ONNX Runtime on compatible Windows machines. Word search and OCR are available when the model or runtime is unavailable. Klip processes queries and history locally.
 
 To stage the model for a source build, run [the verified download script](experiments/fetch-probe.ps1). Copy `target/probes/model.onnx` and `target/probes/tokenizer.json` into the `models` directory beside the executable. Klip verifies these files on load.
+
+Enable **Keep semantic model warm** in the tray to keep the model loaded between searches. It is off by default and uses more memory when enabled.
 
 | Shortcut or action | Result |
 |---|---|
@@ -51,6 +55,23 @@ To stage the model for a source build, run [the verified download script](experi
 | Esc or switch windows | Dismiss history |
 
 Opening from the tray has no reliable paste destination, so selecting a result copies it for manual paste. The same fallback applies when Windows refuses to restore the target. Check the destination and clipboard before retrying. Copied file lists paste as newline-separated paths. Klip never opens the files.
+
+## Maintain history
+
+- **Export history…** saves all retained items, including pins, to a new plaintext JSON Lines file you choose. Each line contains one item with its content, recognized text, source when known, timestamps and usage counts. Screenshot rows include the stored PNG in `png_base64`. Search indexes and thumbnails can be regenerated from saved history. Clearing Klip history leaves any exports on disk.
+- **Rebuild search index…** repairs the word index and queues fresh semantic embeddings. It preserves copies, pinned items, screenshots and recognized text. Word search returns after the rebuild, and semantic results refill in the background when the model is available.
+
+The CLI can report history counts, index queues and file sizes, export history, rebuild search, manage startup and verify or import local MiniLM assets. Put `--portable` before the command to use the profile beside the executable. Quit the tray app for the same profile before running `reindex` or `models import`. When running these commands interactively in PowerShell, pipe the output to `Out-Host` to wait for the GUI executable.
+
+```powershell
+.\klip.exe stats --json | Out-Host
+.\klip.exe export --out .\history.jsonl | Out-Host
+.\klip.exe reindex | Out-Host
+.\klip.exe models list | Out-Host
+.\klip.exe models import .\target\probes | Out-Host
+.\klip.exe install-autostart | Out-Host
+.\klip.exe uninstall-autostart | Out-Host
+```
 
 ## Privacy and limits
 

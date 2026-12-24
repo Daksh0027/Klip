@@ -5,7 +5,9 @@ use crate::view::{self, HEIGHT, WIDTH, view};
 use anyhow::{Result, ensure};
 use klip::config::Settings;
 use std::{
-    path::Path,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::{
@@ -28,6 +30,7 @@ pub const SHELL_READY: u32 = WM_APP + 15;
 pub const THEME_CHANGED: u32 = WM_APP + 16;
 pub const BLUR: usize = 10;
 pub const REPLAY: usize = 11;
+pub const MAINTENANCE: usize = 12;
 pub const OPEN: u32 = 1;
 pub const PAUSE: u32 = 2;
 pub const RELOAD: u32 = 3;
@@ -37,6 +40,10 @@ pub const QUIT: u32 = 6;
 pub const STARTUP: u32 = 7;
 pub const WIN_V: u32 = 8;
 pub const CLEAR_ALL: u32 = 9;
+pub const EXPORT: u32 = 10;
+pub const REINDEX: u32 = 11;
+pub const OCR: u32 = 12;
+pub const KEEP_WARM: u32 = 13;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -410,7 +417,40 @@ impl Shell {
             Shell_NotifyIconW(NIM_MODIFY, &n);
         }
     }
-    pub fn menu(&self) -> u32 {
+    pub fn export_path(&self) -> Result<Option<PathBuf>> {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let mut filename = vec![0; 32768];
+        let default = wide("klip-history.jsonl");
+        filename[..default.len()].copy_from_slice(&default);
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: w!("JSON Lines (*.jsonl)\0*.jsonl\0\0"),
+            lpstrFile: filename.as_mut_ptr(),
+            nMaxFile: filename.len() as u32,
+            lpstrTitle: w!("Export Klip history as a plaintext file"),
+            lpstrDefExt: w!("jsonl"),
+            Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+            ..Default::default()
+        };
+        unsafe {
+            if GetSaveFileNameW(&mut dialog) == 0 {
+                let code = CommDlgExtendedError();
+                ensure!(
+                    code == 0,
+                    "Windows could not open the export dialog ({code:#x})"
+                );
+                return Ok(None);
+            }
+        }
+        let end = filename
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(filename.len());
+        Ok(Some(OsString::from_wide(&filename[..end]).into()))
+    }
+
+    pub fn menu(&self, ocr_enabled: bool, keep_warm: bool) -> u32 {
         unsafe {
             let menu = CreatePopupMenu();
             for (id, label) in [
@@ -426,16 +466,22 @@ impl Shell {
                 (RELOAD, "Reload hotkey"),
                 (WIN_V, "Use Win+V for Klip"),
                 (STARTUP, "Run at startup"),
+                (OCR, "Recognize text in screenshots"),
+                (KEEP_WARM, "Keep semantic model warm"),
                 (STATUS, "Capture status"),
+                (EXPORT, "Export history…"),
+                (REINDEX, "Rebuild search index…"),
                 (CLEAR, "Clear unpinned history…"),
                 (CLEAR_ALL, "Clear all history…"),
                 (QUIT, "Quit Klip"),
             ] {
-                if id == CLEAR || id == QUIT {
+                if matches!(id, EXPORT | CLEAR | QUIT) {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
                 let checked = if (id == STARTUP && crate::startup::registered().unwrap_or(false))
                     || (id == WIN_V && self.win_v.is_some())
+                    || (id == OCR && ocr_enabled)
+                    || (id == KEEP_WARM && keep_warm)
                 {
                     MF_CHECKED
                 } else {

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
-    fs::File,
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -38,9 +38,13 @@ fn runtime() -> Result<&'static ort::environment::Environment> {
 
 pub fn find_assets(profile: &Path) -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
-    [profile.join("models"), executable.parent()?.join("models")]
-        .into_iter()
-        .find(|dir| dir.join("model.onnx").is_file() && dir.join("tokenizer.json").is_file())
+    [
+        profile.join("models").join(MODEL),
+        profile.join("models"),
+        executable.parent()?.join("models"),
+    ]
+    .into_iter()
+    .find(|dir| dir.join("model.onnx").is_file() && dir.join("tokenizer.json").is_file())
 }
 
 fn verified(path: &Path, length: usize, hash: &str) -> Result<Vec<u8>> {
@@ -55,6 +59,41 @@ fn verified(path: &Path, length: usize, hash: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn verified_assets(dir: &Path) -> Result<[Vec<u8>; 2]> {
+    Ok([
+        verified(
+            &dir.join("model.onnx"),
+            22_972_370,
+            "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
+        )?,
+        verified(
+            &dir.join("tokenizer.json"),
+            711_661,
+            "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+        )?,
+    ])
+}
+
+pub fn import_assets(profile: &Path, source: &Path) -> Result<()> {
+    use std::io::Write;
+    let [model, tokenizer] = verified_assets(source)?;
+    let root = profile.join("models");
+    let destination = root.join(MODEL);
+    if destination.try_exists()? {
+        verified_assets(&destination).context("The existing model folder failed verification")?;
+        return Ok(());
+    }
+    fs::create_dir_all(&root)?;
+    let staging = tempfile::tempdir_in(&root)?;
+    for (name, bytes) in [("model.onnx", model), ("tokenizer.json", tokenizer)] {
+        let mut file = File::create(staging.path().join(name))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(staging.path(), destination)?;
+    Ok(())
+}
+
 pub struct Engine {
     model: Session,
     tokenizer: Tokenizer,
@@ -62,16 +101,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
-        let data = verified(
-            &dir.join("model.onnx"),
-            22_972_370,
-            "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
-        )?;
-        let tokens = verified(
-            &dir.join("tokenizer.json"),
-            711_661,
-            "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
-        )?;
+        let [data, tokens] = verified_assets(dir)?;
         let mut tokenizer = Tokenizer::from_bytes(tokens).map_err(anyhow::Error::msg)?;
         tokenizer.with_padding(None);
         tokenizer

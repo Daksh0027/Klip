@@ -75,14 +75,16 @@ pub fn registered() -> Result<bool> {
 }
 
 pub fn toggle(portable: bool) -> Result<bool> {
-    if registered()? {
-        write_entry(RUN_KEY, VALUE, None)?;
-        Ok(false)
-    } else {
-        let command = command(&std::env::current_exe()?, portable)?;
-        write_entry(RUN_KEY, VALUE, Some(&command))?;
-        Ok(true)
-    }
+    let enabled = !registered()?;
+    set(enabled, portable)?;
+    Ok(enabled)
+}
+
+pub fn set(enabled: bool, portable: bool) -> Result<()> {
+    let command = enabled
+        .then(|| command(&std::env::current_exe()?, portable))
+        .transpose()?;
+    write_entry(RUN_KEY, VALUE, command.as_deref())
 }
 
 #[cfg(test)]

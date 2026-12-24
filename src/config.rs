@@ -14,7 +14,11 @@ pub struct Profile {
 
 impl Profile {
     pub fn open(portable: bool) -> Result<Self> {
-        let root = if portable {
+        Self::acquire(Self::root(portable)?)
+    }
+
+    pub fn root(portable: bool) -> Result<PathBuf> {
+        Ok(if portable {
             env::current_exe()?
                 .parent()
                 .context("Missing executable directory")?
@@ -22,8 +26,7 @@ impl Profile {
         } else {
             PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
                 .join("Klip")
-        };
-        Self::acquire(root)
+        })
     }
 
     pub fn acquire(root: PathBuf) -> Result<Self> {
@@ -49,6 +52,14 @@ pub struct Settings {
     pub hotkey: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace_win_v: bool,
+    #[serde(default = "enabled")]
+    pub ocr_enabled: bool,
+    #[serde(default)]
+    pub keep_model_warm: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Settings {

@@ -4,8 +4,11 @@ use anyhow::Result;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use klip::store::{Clip, Hit, Reader, Writer, now};
 use std::{
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -39,12 +42,13 @@ impl Wake {
 pub enum Change {
     Capture(Clip, i64),
     Screenshot(screenshots::Prepared, Option<String>, i64, Sender<bool>),
-    Ocr(i64, i64, Option<String>, Sender<bool>),
+    Ocr(i64, i64, Option<String>, u64, Sender<bool>),
     Pin(i64),
     Delete(i64),
     Used(i64, bool),
     Clear { include_pinned: bool, at: i64 },
     Embeddings(Vec<(i64, i64, semantic::Vector)>, Sender<bool>),
+    Reindex(Sender<bool>),
     Stop,
 }
 pub enum Request {
@@ -65,6 +69,8 @@ pub enum Answer {
 pub struct Workers {
     pub write: Sender<Change>,
     pub images: Sender<(Snapshot, i64)>,
+    controls: Arc<Controls>,
+    ocr_changed: Sender<()>,
     stop_images: Sender<()>,
     image_worker: Option<thread::JoinHandle<()>>,
     requests: Arc<Latest<Option<Request>>>,
@@ -72,6 +78,15 @@ pub struct Workers {
     writer: Option<thread::JoinHandle<()>>,
     reader: Option<thread::JoinHandle<()>>,
     pub semantic: Option<SemanticWorker>,
+    export_db: PathBuf,
+    export: Option<thread::JoinHandle<Result<u64>>>,
+    rebuild: Option<Receiver<bool>>,
+}
+
+struct Controls {
+    // Bit zero is enabled. Increment on every change to invalidate in-flight OCR.
+    ocr: AtomicU64,
+    keep_warm: AtomicBool,
 }
 
 // Each direction has one producer. Replace a stale queued request or result
@@ -110,6 +125,7 @@ impl SemanticWorker {
         assets: std::path::PathBuf,
         writer: Sender<Change>,
         wake: Wake,
+        controls: Arc<Controls>,
     ) -> Result<Self> {
         let requests = Arc::new(Latest::new());
         let answers = Arc::new(Latest::new());
@@ -118,7 +134,9 @@ impl SemanticWorker {
         let (stop, done) = bounded(1);
         let join = thread::Builder::new()
             .name("semantic".into())
-            .spawn(move || semantic_loop(db, &assets, &input, &output, done, writer, wake))?;
+            .spawn(move || {
+                semantic_loop(db, assets, input, output, done, (writer, wake), controls)
+            })?;
         Ok(Self {
             requests,
             answers,
@@ -143,12 +161,12 @@ impl Drop for SemanticWorker {
 
 fn semantic_loop(
     db: Reader,
-    assets: &Path,
-    input: &Latest<SemanticQuery>,
-    output: &Latest<SemanticResult>,
+    assets: PathBuf,
+    input: Arc<Latest<SemanticQuery>>,
+    output: Arc<Latest<SemanticResult>>,
     stop: Receiver<()>,
-    writer: Sender<Change>,
-    wake: Wake,
+    (writer, wake): (Sender<Change>, Wake),
+    controls: Arc<Controls>,
 ) {
     let mut engine = None;
     let mut vectors = semantic::VectorCache::default();
@@ -163,7 +181,7 @@ fn semantic_loop(
             recv(input.receive) -> request => {
                 let Ok(Some((generation,query)))=request else{continue};
                 let rows=(||->Result<_>{
-                    let model=load_engine(&mut engine,assets)?;
+                    let model=load_engine(&mut engine,&assets)?;
                     last_used=Instant::now();
                     let embedding=model.embed(&query)?;
                     last_search=Instant::now();
@@ -184,10 +202,17 @@ fn semantic_loop(
                 };
                 if jobs.is_empty() {
                     if std::mem::take(&mut indexed) {wake.post(CHANGED);}
-                    if last_used.elapsed()>=Duration::from_secs(60){engine=None;}
+                    if controls.keep_warm.load(Ordering::Relaxed) {
+                        if load_engine(&mut engine, &assets).is_err() {
+                            if !notified {wake.post(MODEL_UNAVAILABLE);notified=true;}
+                            wait=Duration::from_secs(15);
+                        }
+                    } else if last_used.elapsed()>=Duration::from_secs(60) {
+                        engine=None;
+                    }
                     continue
                 }
-                let vectors=load_engine(&mut engine,assets).and_then(|model|model.embed_batch(jobs.iter().map(|(_,_,text)|text.as_str())));
+                let vectors=load_engine(&mut engine,&assets).and_then(|model|model.embed_batch(jobs.iter().map(|(_,_,text)|text.as_str())));
                 let Ok(vectors)=vectors else {
                     if !notified {wake.post(MODEL_UNAVAILABLE);notified=true;}
                     wait=Duration::from_secs(15);
@@ -221,7 +246,7 @@ fn load_engine<'a>(
     Ok(engine.as_mut().unwrap())
 }
 
-fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
+fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake, controls: Arc<Controls>) {
     let mut last_prune = Instant::now();
     let mut dirty = true;
     let mut writes = 0;
@@ -265,7 +290,11 @@ fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
                     let _ = ack.send(result.is_ok());
                     result
                 }
-                Change::Ocr(id, state, text, ack) => {
+                Change::Ocr(id, state, text, policy, ack) => {
+                    if controls.ocr.load(Ordering::Acquire) != policy {
+                        let _ = ack.send(false);
+                        continue;
+                    }
                     let result = db.finish_ocr(id, state, text.as_deref());
                     let _ = ack.send(result.is_ok());
                     result
@@ -285,6 +314,11 @@ fn writer_loop(db: Writer, rx: Receiver<Change>, wake: Wake) {
                     );
                     let _ = ack.send(result.is_ok());
                     result
+                }
+                Change::Reindex(done) => {
+                    let _ = done.send(db.rebuild_search().is_ok());
+                    dirty = true;
+                    continue;
                 }
                 Change::Stop => break,
             };
@@ -318,8 +352,10 @@ fn image_loop(
     db: Reader,
     incoming: Receiver<(Snapshot, i64)>,
     stop: Receiver<()>,
+    changed: Receiver<()>,
     writer: Sender<Change>,
     wake: Wake,
+    controls: Arc<Controls>,
 ) {
     let apartment = screenshots::Apartment::initialize().ok();
     let mut engine = None;
@@ -329,8 +365,14 @@ fn image_loop(
         if stop.try_recv().is_ok() {
             break;
         }
+        let policy = controls.ocr.load(Ordering::Acquire);
+        let enabled = policy & 1 != 0;
+        if !enabled {
+            engine = None;
+        }
         crossbeam_channel::select_biased! {
             recv(stop) -> _ => break,
+            recv(changed) -> _ => pending=true,
             recv(incoming) -> input => {
                 let Ok((raw,time))=input else{break};
                 match screenshots::decode(&raw.bytes,raw.png).and_then(|pixels|screenshots::encode(&pixels)) {
@@ -342,7 +384,8 @@ fn image_loop(
                     Err(_)=>wake.loss(),
                 }
             }
-            default(if pending {Duration::ZERO} else {Duration::from_secs(30)}) => {
+            default(if enabled && pending {Duration::ZERO} else {Duration::from_secs(30)}) => {
+                if !enabled || controls.ocr.load(Ordering::Acquire) != policy {continue}
                 match db.pending_screenshot() {
                     Ok(Some((id,png)))=>{
                         if engine.is_none() && apartment.is_some() {
@@ -358,7 +401,7 @@ fn image_loop(
                             (3,None)
                         };
                         let (ack,done)=bounded(1);
-                        if writer.send(Change::Ocr(id,state,text,ack)).is_err(){break}
+                        if writer.send(Change::Ocr(id,state,text,policy,ack)).is_err(){break}
                         pending=done.recv().unwrap_or(false);
                     }
                     Ok(None)=>pending=false,
@@ -378,7 +421,18 @@ fn fetch(read: &Reader, id: i64, plain: bool) -> Result<Option<Payload>> {
 }
 
 impl Workers {
+    #[cfg(test)]
     pub fn start(path: &Path, db: Writer, wake: Wake) -> Result<Self> {
+        Self::start_configured(path, db, wake, true, false)
+    }
+
+    pub fn start_configured(
+        path: &Path,
+        db: Writer,
+        wake: Wake,
+        ocr_enabled: bool,
+        keep_warm: bool,
+    ) -> Result<Self> {
         let read = Reader::open(path)?;
         let ocr_read = Reader::open(path)?;
         let requests = Arc::new(Latest::<Option<Request>>::new());
@@ -386,9 +440,14 @@ impl Workers {
         let input = requests.clone();
         let output = answers.clone();
         let (write, rx) = bounded(8);
+        let controls = Arc::new(Controls {
+            ocr: AtomicU64::new(u64::from(ocr_enabled)),
+            keep_warm: AtomicBool::new(keep_warm),
+        });
+        let writer_controls = controls.clone();
         let writer = thread::Builder::new()
             .name("history".into())
-            .spawn(move || writer_loop(db, rx, wake))?;
+            .spawn(move || writer_loop(db, rx, wake, writer_controls))?;
         let reader = thread::Builder::new()
             .name("search".into())
             .spawn(move || {
@@ -427,16 +486,29 @@ impl Workers {
             })?;
         let (images, incoming) = bounded(1);
         let (stop_images, stop) = bounded(1);
+        let (ocr_changed, changed) = bounded(1);
         let image_writer = write.clone();
+        let image_controls = controls.clone();
         let image_worker = thread::Builder::new()
             .name("screenshots".into())
-            .spawn(move || image_loop(ocr_read, incoming, stop, image_writer, wake))?;
+            .spawn(move || {
+                image_loop(
+                    ocr_read,
+                    incoming,
+                    stop,
+                    changed,
+                    image_writer,
+                    wake,
+                    image_controls,
+                )
+            })?;
         let semantic = if let Some(assets) = path.parent().and_then(semantic::find_assets) {
             Some(SemanticWorker::start(
                 Reader::open(path)?,
                 assets,
                 write.clone(),
                 wake,
+                controls.clone(),
             )?)
         } else {
             None
@@ -445,13 +517,79 @@ impl Workers {
             semantic,
             write,
             images,
+            controls,
+            ocr_changed,
             stop_images,
             image_worker: Some(image_worker),
             requests,
             answers,
             writer: Some(writer),
             reader: Some(reader),
+            export_db: path.to_owned(),
+            export: None,
+            rebuild: None,
         })
+    }
+    pub fn ocr_enabled(&self) -> bool {
+        self.controls.ocr.load(Ordering::Acquire) & 1 != 0
+    }
+    pub fn keep_warm(&self) -> bool {
+        self.controls.keep_warm.load(Ordering::Relaxed)
+    }
+    pub fn configure(&self, ocr_enabled: bool, keep_warm: bool) {
+        if self.ocr_enabled() != ocr_enabled {
+            self.controls.ocr.fetch_add(1, Ordering::AcqRel);
+            let _ = self.ocr_changed.try_send(());
+        }
+        self.controls.keep_warm.store(keep_warm, Ordering::Relaxed);
+    }
+    pub fn exporting(&self) -> bool {
+        self.export.is_some()
+    }
+    pub fn export(&mut self, destination: PathBuf) -> Result<()> {
+        anyhow::ensure!(!self.exporting(), "An export is already running");
+        let db = self.export_db.clone();
+        self.export = Some(
+            thread::Builder::new()
+                .name("export".into())
+                .spawn(move || Reader::open(&db)?.export_history(&destination))?,
+        );
+        Ok(())
+    }
+    pub fn take_export(&mut self) -> Option<Result<u64>> {
+        self.export
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+            .then(|| self.finish_export())
+    }
+    fn finish_export(&mut self) -> Result<u64> {
+        self.export
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("No export is running"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("The export worker stopped"))?
+    }
+    pub fn rebuilding(&self) -> bool {
+        self.rebuild.is_some()
+    }
+    pub fn reindex(&mut self) -> Result<()> {
+        anyhow::ensure!(!self.rebuilding(), "The search index is already rebuilding");
+        let (ack, done) = bounded(1);
+        self.write
+            .try_send(Change::Reindex(ack))
+            .map_err(|_| anyhow::anyhow!("History is busy"))?;
+        self.rebuild = Some(done);
+        Ok(())
+    }
+    pub fn take_reindex(&mut self) -> Option<bool> {
+        use crossbeam_channel::TryRecvError;
+        let success = match self.rebuild.as_ref()?.try_recv() {
+            Ok(success) => success,
+            Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.rebuild = None;
+        Some(success)
     }
     pub fn request(&self, req: Request) {
         self.requests.replace(Some(req))
@@ -460,6 +598,9 @@ impl Workers {
 
 impl Drop for Workers {
     fn drop(&mut self) {
+        if self.exporting() {
+            let _ = self.finish_export();
+        }
         self.semantic.take();
         let _ = self.stop_images.try_send(());
         if let Some(handle) = self.image_worker.take() {

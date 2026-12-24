@@ -1,6 +1,8 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
 use std::{
+    io::{BufWriter, Write},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -173,6 +175,18 @@ impl Writer {
             .execute("DELETE FROM items WHERE ?1 OR pinned=0", [include_pinned])?;
         Ok(())
     }
+    pub fn rebuild_search(&self) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute_batch(
+            "INSERT INTO items_fts(items_fts) VALUES('rebuild');
+             INSERT INTO items_fts(items_fts,rank) VALUES('integrity-check',1);
+             DELETE FROM embeddings;
+             UPDATE items SET revision=revision+1,
+                 emb_state=CASE WHEN coalesce(text,ocr_text,'')<>'' THEN 0 ELSE 3 END;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn save_embedding(
         &self,
         id: i64,
@@ -251,7 +265,116 @@ fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
     })
 }
 
+#[derive(Serialize)]
+pub struct HistoryStats {
+    pub text: i64,
+    pub files: i64,
+    pub screenshots: i64,
+    pub pinned: i64,
+    pub pending_ocr: i64,
+    pub pending_embeddings: i64,
+    pub indexed_embeddings: i64,
+    pub screenshot_png_bytes: i64,
+}
+
+#[derive(Serialize)]
+struct ExportItem {
+    id: i64,
+    kind: &'static str,
+    text: Option<String>,
+    ocr_text: Option<String>,
+    source: Option<String>,
+    created_at_ms: i64,
+    last_seen_at_ms: i64,
+    last_used_at_ms: Option<i64>,
+    copies: i64,
+    copy_only_count: i64,
+    paste_requests: i64,
+    pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    png_base64: Option<String>,
+}
+
 impl Reader {
+    pub fn stats(&self) -> Result<HistoryStats> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FILTER (WHERE kind=0), count(*) FILTER (WHERE kind=2),
+                    count(*) FILTER (WHERE kind=1), count(*) FILTER (WHERE pinned=1),
+                    count(*) FILTER (WHERE kind=1 AND ocr_state=0),
+                    count(*) FILTER (WHERE emb_state=0),
+                    (SELECT count(*) FROM embeddings),
+                    coalesce((SELECT sum(png_bytes) FROM screenshots),0)
+             FROM items",
+            [],
+            |r| {
+                Ok(HistoryStats {
+                    text: r.get(0)?,
+                    files: r.get(1)?,
+                    screenshots: r.get(2)?,
+                    pinned: r.get(3)?,
+                    pending_ocr: r.get(4)?,
+                    pending_embeddings: r.get(5)?,
+                    indexed_embeddings: r.get(6)?,
+                    screenshot_png_bytes: r.get(7)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn export_history(&self, destination: &Path) -> Result<u64> {
+        ensure!(
+            !destination.try_exists()?,
+            "Choose a new filename for the export"
+        );
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let count = {
+            let mut out = BufWriter::new(temp.as_file_mut());
+            let mut stmt = self.0.prepare(
+                "SELECT i.id, i.kind, i.text, i.ocr_text, i.source_exe, i.created_at,
+                        i.last_seen_at, i.last_used_at, i.copies, i.copy_only_count,
+                        i.paste_requests, i.pinned, s.png
+                 FROM items AS i LEFT JOIN screenshots AS s ON s.item_id=i.id ORDER BY i.id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                let item = ExportItem {
+                    id: row.get(0)?,
+                    kind: match row.get::<_, i64>(1)? {
+                        0 => "text",
+                        1 => "screenshot",
+                        2 => "files",
+                        _ => anyhow::bail!("Unrecognized history item type"),
+                    },
+                    text: row.get(2)?,
+                    ocr_text: row.get(3)?,
+                    source: row.get(4)?,
+                    created_at_ms: row.get(5)?,
+                    last_seen_at_ms: row.get(6)?,
+                    last_used_at_ms: row.get(7)?,
+                    copies: row.get(8)?,
+                    copy_only_count: row.get(9)?,
+                    paste_requests: row.get(10)?,
+                    pinned: row.get(11)?,
+                    png_base64: row.get::<_, Option<Vec<u8>>>(12)?.map(base64::encode),
+                };
+                serde_json::to_writer(&mut out, &item)?;
+                out.write_all(b"\n")?;
+                count += 1;
+            }
+            out.flush()?;
+            count
+        };
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(destination)
+            .with_context(|| format!("Could not save the export to {}", destination.display()))?;
+        Ok(count)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(
             path,

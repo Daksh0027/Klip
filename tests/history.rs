@@ -58,13 +58,128 @@ fn clip(text: &str) -> Clip {
 }
 
 #[test]
+fn maintenance_exports_full_items_and_repairs_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("klip.db");
+    let writer = Writer::open(&path)?;
+    let reader = Reader::open(&path)?;
+    let png = include_bytes!("fixtures/ocr-sample.png");
+    let copied = "multiline café\nsecond line";
+    writer.add(&clip(copied), now())?;
+    writer.add(
+        &Clip {
+            kind: Kind::Files,
+            ..clip("C:\\sample.png")
+        },
+        now(),
+    )?;
+    writer.add_screenshot(&[1; 32], png, &[0; 2304], Some("brave.exe"), now())?;
+    let id = reader
+        .search("")?
+        .into_iter()
+        .find(|hit| hit.screenshot)
+        .unwrap()
+        .id;
+    writer.finish_ocr(id, 1, Some("connection reset by peer"))?;
+    writer.pin(id)?;
+    let (_, revision, _) = reader.pending_embedding()?.unwrap();
+    writer.save_embedding(id, revision, "example", &[0; EMBEDDING_DIM])?;
+    assert_eq!(reader.stats()?.indexed_embeddings, 1);
+
+    writer
+        .0
+        .execute("INSERT INTO items_fts(items_fts) VALUES('delete-all')", [])?;
+    assert!(reader.search("connection")?.is_empty());
+    writer.rebuild_search()?;
+    assert!(reader.search("connection")?[0].pinned);
+    assert_eq!(reader.search("cafe")?.len(), 1);
+    assert_eq!(reader.stats()?.pending_embeddings, 3);
+    writer.save_embedding(id, revision, "example", &[0; EMBEDDING_DIM])?;
+    assert_eq!(reader.stats()?.indexed_embeddings, 0);
+
+    let out = dir.path().join("history.jsonl");
+    assert_eq!(reader.export_history(&out)?, 3);
+    let data = std::fs::read_to_string(&out)?;
+    let rows = data
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(rows[0]["text"], copied);
+    assert_eq!(rows[1]["text"], "C:\\sample.png");
+    assert_eq!(rows[1]["kind"], "files");
+    assert_eq!(rows[2]["ocr_text"], "connection reset by peer");
+    assert_eq!(rows[2]["source"], "brave.exe");
+    assert_eq!(rows[2]["pinned"], true);
+    assert_eq!(
+        base64::decode(rows[2]["png_base64"].as_str().unwrap())?,
+        png
+    );
+    assert!(reader.export_history(&out).is_err());
+    assert!(reader.export_history(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&out)?, data);
+    Ok(())
+}
+
+#[test]
+fn portable_cli_operates_on_the_profile_beside_the_executable() -> Result<()> {
+    use std::{fs, process::Command};
+    let folder = tempfile::tempdir()?;
+    let exe = folder.path().join("Klip.exe");
+    fs::copy(env!("CARGO_BIN_EXE_klip"), &exe)?;
+    let path = folder.path().join("klip.db");
+    let writer = Writer::open(&path)?;
+    writer.add(&clip("portable maintenance phrase"), now())?;
+    let default_root = folder.path().join("unused-appdata");
+    let run = |args: &[&str]| {
+        Command::new(&exe)
+            .args(["--portable"])
+            .args(args)
+            .current_dir(folder.path())
+            .env("LOCALAPPDATA", &default_root)
+            .output()
+    };
+    let result = run(&["stats", "--json"])?;
+    assert!(result.status.success(), "{:?}", result);
+    let stats: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(stats["text"], 1);
+    assert!(stats["database_bytes"].as_u64().unwrap() > 0);
+    assert!(run(&["export", "--out", "copied.jsonl"])?.status.success());
+    assert!(
+        fs::read_to_string(folder.path().join("copied.jsonl"))?
+            .contains("portable maintenance phrase")
+    );
+    assert!(!run(&["export", "--out", "copied.jsonl"])?.status.success());
+    writer
+        .0
+        .execute("INSERT INTO items_fts(items_fts) VALUES('delete-all')", [])?;
+    drop(writer);
+    let result = run(&["reindex"])?;
+    assert!(result.status.success(), "{:?}", result);
+    assert_eq!(Reader::open(&path)?.search("maintenance")?.len(), 1);
+    assert!(run(&["models", "list"])?.status.success());
+    assert!(!run(&["models", "import", "."])?.status.success());
+    assert!(!folder.path().join("models").exists());
+    assert!(!default_root.exists());
+    Ok(())
+}
+
+#[test]
 fn profiles_are_exclusive_and_keys_are_validated() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let open = || Profile::acquire(dir.path().to_owned());
     let p = open()?;
     assert!(open().is_err());
     assert!(!Writer::open(&p.db)?.consented()?);
-    assert!(Settings::load(dir.path())?.binding().is_ok());
+    let mut settings = Settings::load(dir.path())?;
+    assert!(settings.binding().is_ok());
+    assert!(settings.ocr_enabled);
+    assert!(!settings.keep_model_warm);
+    settings.ocr_enabled = false;
+    settings.keep_model_warm = true;
+    settings.save(dir.path())?;
+    let settings = Settings::load(dir.path())?;
+    assert!(!settings.ocr_enabled);
+    assert!(settings.keep_model_warm);
     for binding in [
         "V",
         "Ctrl+Shift+",
@@ -75,6 +190,8 @@ fn profiles_are_exclusive_and_keys_are_validated() -> Result<()> {
     ] {
         assert!(
             Settings {
+                ocr_enabled: true,
+                keep_model_warm: false,
                 replace_win_v: false,
                 hotkey: binding.into()
             }

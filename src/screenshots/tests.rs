@@ -34,9 +34,29 @@ fn screenshot_search_and_replay_after_restart() -> Result<()> {
     assert!(Reader::open(&path)?.search("conn")?.is_empty());
     drop(writer);
 
-    let workers = Workers::start(&path, Writer::open(&path)?, Wake(0))?;
+    let workers = Workers::start_configured(&path, Writer::open(&path)?, Wake(0), false, false)?;
     let reader = Reader::open(&path)?;
     assert_eq!(reader.search("")?.len(), 1);
+    workers.images.send((
+        Snapshot {
+            bytes: SAMPLE.to_vec(),
+            png: true,
+            source: None,
+        },
+        now(),
+    ))?;
+    let inspect = rusqlite::Connection::open(&path)?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while inspect.query_row("SELECT copies FROM items", [], |r| r.get::<_, i64>(0))? != 2 {
+        ensure!(
+            Instant::now() < deadline,
+            "Capture did not run with OCR disabled"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reader.stats()?.pending_ocr, 1);
+    assert!(reader.search("connection")?.is_empty());
+    workers.configure(true, false);
     let deadline = Instant::now() + Duration::from_secs(8);
     let hit = loop {
         if let Some(hit) = reader.search("connection")?.pop() {
@@ -52,6 +72,7 @@ fn screenshot_search_and_replay_after_restart() -> Result<()> {
     };
     assert!(hit.screenshot && hit.preview.to_lowercase().contains("reset by peer"));
     assert_eq!(hit.thumbnail.as_ref().unwrap().len(), 24 * 24 * 4);
+    workers.configure(false, false);
     workers.images.send((
         Snapshot {
             bytes: SAMPLE.to_vec(),
@@ -60,10 +81,9 @@ fn screenshot_search_and_replay_after_restart() -> Result<()> {
         },
         now(),
     ))?;
-    let inspect = rusqlite::Connection::open(&path)?;
     while inspect.query_row("SELECT copies FROM items WHERE id=?", [hit.id], |r| {
         r.get::<_, i64>(0)
-    })? != 2
+    })? != 3
     {
         ensure!(
             Instant::now() < deadline,

@@ -28,6 +28,7 @@ pub struct View {
     pub top: usize,
     pub list: bool,
     pub paused: bool,
+    pub ocr_disabled: bool,
     pub loading: bool,
     pub searching_meaning: bool,
     pub error: bool,
@@ -297,6 +298,7 @@ impl View {
                 }
                 let preview = if hit.screenshot && hit.preview.is_empty() {
                     match hit.ocr_state {
+                        0 if self.ocr_disabled => "Screenshot · OCR off",
                         0 => "Screenshot · Reading text…",
                         2 => "Screenshot · OCR failed",
                         3 => "Screenshot · OCR unavailable",

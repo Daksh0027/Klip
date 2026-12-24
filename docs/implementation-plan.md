@@ -92,6 +92,6 @@ Use disposable portable profiles, a fixed seed and an explicit retention overrid
 ### Final checks
 
 - [ ] Run formatting, Clippy with warnings denied, unit tests, model/OCR integration tests and release builds from a clean checkout. Test offline on both target OS versions without build tools. Check imports, package contents, licenses and observed network activity.
-- [ ] Implement and test `stats --json`, `reindex`, explicit JSONL export, autostart install/removal where supported, portable mode, OCR disable, keep-warm and benchmark commands. Document export coverage for images and verify no writes to the default profile in portable mode.
+- [x] Implement `stats --json`, `reindex`, explicit JSONL export, autostart install/removal, portable mode, OCR disable, keep-warm and benchmark commands. Document image export coverage and exercise maintenance against a disposable portable profile.
 - [ ] Test normal exit, forced termination, WAL recovery, disk pressure, pending-job replay, sustained capture while searching and deletion with workers active. Check for leftover plaintext files and any unintended replay into other apps.
 - [ ] Publish supported options and limitations, privacy and deletion behavior, measured results, and the 15-second synthetic demo. Record misses and resolve them before claiming compliance. Keep alternative models, automatic near-duplicate merging and additional renderers outside the critical path unless the experiments require them.

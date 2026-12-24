@@ -15,7 +15,10 @@ mod worker;
 
 use anyhow::{Result, ensure};
 use clipboard::{Formats, Listener};
-use klip::{config::Profile, store::Writer};
+use klip::{
+    config::{Profile, Settings},
+    store::{Reader, Writer},
+};
 use paste::{Outcome, Target};
 use shell::*;
 use std::{
@@ -442,7 +445,85 @@ impl App {
             CLEAR_ALL => self.clear_history(true),
             RELOAD => {
                 self.shell.configure(&self.profile.root);
+                if let Ok(settings) = Settings::load(&self.profile.root) {
+                    self.workers
+                        .configure(settings.ocr_enabled, settings.keep_model_warm);
+                    view(|v| v.ocr_disabled = !settings.ocr_enabled);
+                    self.shell.refresh();
+                }
                 self.shell.tray(false);
+            }
+            OCR | KEEP_WARM => {
+                let result = (|| -> Result<_> {
+                    let mut settings = Settings::load(&self.profile.root)?;
+                    if action == OCR {
+                        settings.ocr_enabled = !self.workers.ocr_enabled();
+                    } else {
+                        settings.keep_model_warm = !self.workers.keep_warm();
+                    }
+                    settings.save(&self.profile.root)?;
+                    self.workers
+                        .configure(settings.ocr_enabled, settings.keep_model_warm);
+                    view(|v| v.ocr_disabled = !settings.ocr_enabled);
+                    self.shell.refresh();
+                    Ok(settings)
+                })();
+                match result {
+                    Ok(settings) if action == OCR => self.shell.notice(if settings.ocr_enabled {
+                        "Screenshot OCR is on. Pending screenshots will be processed."
+                    } else {
+                        "Screenshot OCR is off. Previously recognized text stays searchable."
+                    }),
+                    Ok(settings) => self.shell.notice(if settings.keep_model_warm {
+                        "Klip will keep the semantic model in memory when available."
+                    } else {
+                        "Klip will unload the semantic model after it has been idle."
+                    }),
+                    Err(err) => {
+                        dialog(
+                            &format!("Could not save Klip settings.\n\n{err:#}"),
+                            MB_ICONWARNING,
+                        );
+                    }
+                }
+            }
+            EXPORT => {
+                if self.workers.exporting() {
+                    self.shell.notice("A history export is already running.");
+                } else {
+                    let result = (|| -> Result<()> {
+                        if let Some(path) = self.shell.export_path()? {
+                            ensure!(!path.try_exists()?, "Choose a new filename for the export.");
+                            self.workers.export(path)?;
+                            unsafe { SetTimer(self.shell.hwnd, MAINTENANCE, 200, None) };
+                            self.shell.notice("Exporting Klip history…");
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = result {
+                        dialog(
+                            &format!("Could not export history.\n\n{err:#}"),
+                            MB_ICONWARNING,
+                        );
+                    }
+                }
+            }
+            REINDEX => {
+                if self.workers.rebuilding() {
+                    self.shell.notice("The search index is already rebuilding.");
+                } else if dialog(
+                    "Rebuild word and semantic search from saved history? Semantic matches will return as background indexing completes.",
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION,
+                ) == IDYES
+                {
+                    if self.workers.reindex().is_ok() {
+                        unsafe { SetTimer(self.shell.hwnd, MAINTENANCE, 200, None) };
+                        self.shell.notice("Rebuilding the search index…");
+                    } else {
+                        self.shell
+                            .notice("History is busy. Try rebuilding the search index again.");
+                    }
+                }
             }
             WIN_V => {
                 if let Err(err) = self.shell.toggle_win_v(&self.profile.root) {
@@ -502,7 +583,7 @@ impl App {
                 TRAY => match msg.lParam as u32 {
                     WM_LBUTTONUP => self.open(false),
                     WM_RBUTTONUP => {
-                        let action = self.shell.menu();
+                        let action = self.shell.menu(self.workers.ocr_enabled(), self.workers.keep_warm());
                         if !self.tray_action(action)? {
                             break;
                         }
@@ -556,6 +637,29 @@ impl App {
                     self.search(true)
                 }
                 CHANGED => self.search(false),
+                WM_TIMER if msg.wParam == MAINTENANCE => {
+                    if let Some(success) = self.workers.take_reindex() {
+                        if success {
+                            self.search(false);
+                        }
+                        self.shell.notice(if success {
+                            "Word index rebuilt. Semantic indexing will resume in the background if the model is available."
+                        } else {
+                            "Could not rebuild the search index. Check disk space and permissions."
+                        });
+                    }
+                    if let Some(result) = self.workers.take_export() {
+                        match result {
+                            Ok(count) => self.shell.notice(&format!("Exported {count} history items.")),
+                            Err(err) => {
+                                dialog(&format!("Could not export history.\n\n{err:#}"), MB_ICONWARNING);
+                            }
+                        }
+                    }
+                    if !self.workers.rebuilding() && !self.workers.exporting() {
+                        unsafe { KillTimer(hwnd, MAINTENANCE) };
+                    }
+                }
                 ANSWER => self.answer(),
                 SEMANTIC => self.semantic_answer(),
                 MODEL_UNAVAILABLE => self.shell.notice("Semantic search is unavailable. Word search is still active."),
@@ -586,12 +690,7 @@ impl App {
     }
 }
 
-fn start() -> Result<()> {
-    let mut portable = false;
-    for arg in std::env::args_os().skip(1) {
-        ensure!(arg == "--portable", "Usage: klip.exe [--portable]");
-        portable = true;
-    }
+fn start(portable: bool) -> Result<()> {
     let profile = Profile::open(portable)?;
     let db = Writer::open(&profile.db)?;
     let mut shell = Shell::new()?;
@@ -613,7 +712,15 @@ fn start() -> Result<()> {
         "Cannot add the Klip tray icon. Capture has not started."
     );
     let wake = Wake(shell.hwnd as isize);
-    let workers = Workers::start(&profile.db, db, wake)?;
+    let settings = Settings::load(&profile.root).ok();
+    let workers = Workers::start_configured(
+        &profile.db,
+        db,
+        wake,
+        settings.as_ref().is_none_or(|s| s.ocr_enabled),
+        settings.is_some_and(|s| s.keep_model_warm),
+    )?;
+    view(|v| v.ocr_disabled = !workers.ocr_enabled());
     let listener = Some(Listener::start(
         formats,
         workers.write.clone(),
@@ -637,8 +744,83 @@ fn start() -> Result<()> {
 }
 
 fn main() {
-    if let Err(err) = start() {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let portable = args.next_if(|arg| arg == "--portable").is_some();
+    let args: Vec<_> = args.collect();
+    if !args.is_empty() {
+        if let Err(err) = maintenance(portable, &args) {
+            eprintln!("Klip: {err:#}");
+            std::process::exit(1);
+        }
+    } else if let Err(err) = start(portable) {
         dialog(&format!("Klip stopped.\n\n{err:#}"), MB_ICONERROR);
         std::process::exit(1);
     }
+}
+
+fn maintenance(portable: bool, args: &[std::ffi::OsString]) -> Result<()> {
+    use std::io::Write;
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Console::*};
+
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    let root = Profile::root(portable)?;
+    let db = root.join("klip.db");
+    let mut stdout = std::io::stdout().lock();
+    match args {
+        [cmd, flag] if cmd == "stats" && flag == "--json" => {
+            let mut stats = serde_json::to_value(Reader::open(&db)?.stats()?)?;
+            stats["database_bytes"] = db.metadata()?.len().into();
+            stats["wal_bytes"] = root
+                .join("klip.db-wal")
+                .metadata()
+                .map_or(0, |m| m.len())
+                .into();
+            writeln!(stdout, "{stats}")?;
+        }
+        [cmd] if cmd == "reindex" => {
+            let _profile = Profile::acquire(root)?;
+            ensure!(db.is_file(), "There is no Klip history for this profile");
+            Writer::open(&db)?.rebuild_search()?;
+            writeln!(
+                stdout,
+                "Search index rebuilt. Semantic indexing resumes when Klip runs."
+            )?;
+        }
+        [cmd, flag, path] if cmd == "export" && (flag == "--out" || flag == "--output") => {
+            let count = Reader::open(&db)?.export_history(std::path::Path::new(path))?;
+            writeln!(stdout, "Exported {count} items.")?;
+        }
+        [cmd, sub] if cmd == "models" && sub == "list" => {
+            if let Some(path) = semantic::find_assets(&root) {
+                semantic::verified_assets(&path)?;
+                writeln!(stdout, "{}  {}", semantic::MODEL, path.display())?;
+            } else {
+                writeln!(stdout, "{}  unavailable", semantic::MODEL)?;
+            }
+        }
+        [cmd, sub, path] if cmd == "models" && sub == "import" => {
+            let profile = Profile::acquire(root)?;
+            semantic::import_assets(&profile.root, std::path::Path::new(path))?;
+            writeln!(stdout, "Installed {}.", semantic::MODEL)?;
+        }
+        [cmd] if cmd == "install-autostart" || cmd == "uninstall-autostart" => {
+            let enabled = cmd == "install-autostart";
+            startup::set(enabled, portable)?;
+            writeln!(
+                stdout,
+                "Klip startup is {}.",
+                if enabled { "on" } else { "off" }
+            )?;
+        }
+        _ => anyhow::bail!(
+            "Usage: klip.exe [--portable] [stats --json | reindex | export --out FILE | models list | models import DIRECTORY | install-autostart | uninstall-autostart]"
+        ),
+    }
+    stdout.flush()?;
+    Ok(())
 }
