@@ -258,7 +258,7 @@ impl Workers {
                                 png.map(|png| {
                                     let img = screenshots::decode(&png, true)?;
                                     let img = image::DynamicImage::ImageRgba8(img)
-                                        .thumbnail(680, 348)
+                                        .thumbnail((crate::view::WIDTH - 28) as u32, 296)
                                         .into_rgba8();
                                     let (width, height) = img.dimensions();
                                     Ok(crate::view::Preview {

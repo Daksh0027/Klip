@@ -240,7 +240,7 @@ fn preview(shell: &Shell) -> Result<()> {
         let old = SelectObject(dc, bmp);
         SetBkMode(dc, TRANSPARENT as i32);
         view(|v| v.render(dc));
-        SetViewportOrgEx(dc, 50, 13, null_mut());
+        SetViewportOrgEx(dc, view::EDIT_X, view::EDIT_Y, null_mut());
         SendMessageW(shell.edit, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
         GdiFlush();
         std::fs::write(

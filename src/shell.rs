@@ -35,6 +35,7 @@ pub const CLEAR: u32 = 4;
 pub const STATUS: u32 = 5;
 pub const QUIT: u32 = 6;
 pub const STARTUP: u32 = 7;
+pub const WIN_V: u32 = 8;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -113,6 +114,7 @@ pub struct Shell {
     binding: Option<(u32, u32)>,
     hotkey_id: i32,
     shortcut: String,
+    win_v: Option<crate::win_v::WinV>,
 }
 
 impl Shell {
@@ -176,17 +178,19 @@ impl Shell {
                 binding: None,
                 hotkey_id: 1,
                 shortcut: String::new(),
+                win_v: None,
             };
             shell.apply_backdrop(theme::current());
-            shell.position();
+            shell.position(false);
             Ok(shell)
         }
     }
-    pub fn position(&mut self) {
+    pub fn position(&mut self, near_caret: bool) {
         unsafe {
             let mut cursor = POINT::default();
             GetCursorPos(&mut cursor);
-            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let anchor = near_caret.then(|| caret_position().unwrap_or(cursor));
+            let monitor = MonitorFromPoint(anchor.unwrap_or(cursor), MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -204,11 +208,12 @@ impl Shell {
                 .max(48);
             let px = |v: i32| (v * dpi + 48) / 96;
             let (width, height) = (px(WIDTH), px(HEIGHT));
+            let (left, top) = placement(work, width, height, px(10), anchor);
             SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                work.left + (work.right - work.left - width) / 2,
-                work.top + (work.bottom - work.top - height) / 2,
+                left,
+                top,
                 width,
                 height,
                 SWP_NOACTIVATE,
@@ -217,8 +222,15 @@ impl Shell {
             if SetWindowRgn(self.hwnd, region, 1) == 0 {
                 DeleteObject(region);
             }
-            MoveWindow(self.edit, px(50), px(13), px(535), px(28), 1);
-            let font = view::font(px(19), false);
+            MoveWindow(
+                self.edit,
+                px(view::EDIT_X),
+                px(view::EDIT_Y),
+                px(WIDTH - 66),
+                px(26),
+                1,
+            );
+            let font = view::font(px(17), false);
             SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
             if !self.font.is_null() {
                 DeleteObject(self.font);
@@ -296,9 +308,10 @@ impl Shell {
         String::from_utf16_lossy(&buf[..len as usize])
     }
     pub fn configure(&mut self, root: &Path) {
-        let Ok((name, key)) =
-            Settings::load(root).and_then(|s| Ok((s.hotkey.clone(), s.binding()?)))
-        else {
+        let Ok((settings, key)) = Settings::load(root).and_then(|s| {
+            let binding = s.binding()?;
+            Ok((s, binding))
+        }) else {
             dialog(
                 &format!(
                     "Cannot read a valid hotkey in {}. Use Ctrl+Shift+V or a similar shortcut, then choose Reload hotkey in the tray. Any previous shortcut stays active.",
@@ -308,6 +321,10 @@ impl Shell {
             );
             return;
         };
+        if let Err(err) = self.set_win_v(settings.replace_win_v) {
+            self.notice(&format!("Win+V is unavailable. {err}"));
+        }
+        let name = settings.hotkey;
         if Some(key) == self.binding {
             return;
         }
@@ -331,6 +348,31 @@ impl Shell {
         self.binding = Some(key);
         self.shortcut = name;
     }
+    fn set_win_v(&mut self, enabled: bool) -> Result<()> {
+        match (enabled, self.win_v.is_some()) {
+            (true, false) => self.win_v = Some(crate::win_v::WinV::install(self.hwnd)?),
+            (false, true) => self.win_v = None,
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn toggle_win_v(&mut self, root: &Path) -> Result<()> {
+        let previous = self.win_v.is_some();
+        let mut settings = Settings::load(root)?;
+        settings.replace_win_v = !previous;
+        if settings.replace_win_v {
+            self.set_win_v(true)?;
+            if let Err(err) = settings.save(root) {
+                self.set_win_v(false)?;
+                return Err(err);
+            }
+        } else {
+            settings.save(root)?;
+            self.set_win_v(false)?;
+        }
+        self.tray(false);
+        Ok(())
+    }
     fn data(&self) -> NOTIFYICONDATAW {
         let mut n = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -344,7 +386,12 @@ impl Shell {
         let tip = if self.paused {
             "Klip • Paused".into()
         } else {
-            format!("Klip • Clipboard history  {}", self.shortcut)
+            let key = if self.win_v.is_some() {
+                "Win+V"
+            } else {
+                &self.shortcut
+            };
+            format!("Klip • Clipboard history  {key}")
         };
         copy_str(&mut n.szTip, &tip);
         n
@@ -376,6 +423,7 @@ impl Shell {
                     },
                 ),
                 (RELOAD, "Reload hotkey"),
+                (WIN_V, "Use Win+V for Klip"),
                 (STARTUP, "Run at startup"),
                 (STATUS, "Capture status"),
                 (CLEAR, "Clear unpinned history…"),
@@ -384,7 +432,9 @@ impl Shell {
                 if id == CLEAR || id == QUIT {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
-                let checked = if id == STARTUP && crate::startup::registered().unwrap_or(false) {
+                let checked = if (id == STARTUP && crate::startup::registered().unwrap_or(false))
+                    || (id == WIN_V && self.win_v.is_some())
+                {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -465,6 +515,7 @@ fn copy_str(dst: &mut [u16], s: &str) {
 }
 impl Drop for Shell {
     fn drop(&mut self) {
+        self.win_v.take();
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &self.data());
             UnregisterHotKey(self.hwnd, self.hotkey_id);
@@ -475,4 +526,65 @@ impl Drop for Shell {
             }
         }
     }
+}
+
+fn caret_position() -> Option<POINT> {
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut info) == 0
+            || info.hwndCaret.is_null()
+            || info.hwndActive != GetForegroundWindow()
+        {
+            return None;
+        }
+        let mut point = POINT {
+            x: info.rcCaret.left,
+            y: info.rcCaret.bottom,
+        };
+        (ClientToScreen(info.hwndCaret, &mut point) != 0).then_some(point)
+    }
+}
+
+fn placement(work: RECT, width: i32, height: i32, gap: i32, anchor: Option<POINT>) -> (i32, i32) {
+    let Some(point) = anchor else {
+        return (
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
+        );
+    };
+    let below = point.y + gap;
+    let above = point.y - gap - height;
+    let y = if below + height > work.bottom && above >= work.top {
+        above
+    } else {
+        below
+    };
+    (
+        point
+            .x
+            .clamp(work.left, (work.right - width).max(work.left)),
+        y.clamp(work.top, (work.bottom - height).max(work.top)),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn palette_placement_stays_on_the_caret_monitor() {
+    let work = RECT {
+        left: -1280,
+        top: 0,
+        right: 0,
+        bottom: 680,
+    };
+    assert_eq!(
+        placement(work, 540, 420, 10, Some(POINT { x: -1200, y: 40 })),
+        (-1200, 50)
+    );
+    assert_eq!(
+        placement(work, 540, 420, 10, Some(POINT { x: -20, y: 650 })),
+        (-540, 220)
+    );
 }

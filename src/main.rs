@@ -9,6 +9,7 @@ mod smoke;
 mod startup;
 mod theme;
 mod view;
+mod win_v;
 mod worker;
 
 use anyhow::{Result, ensure};
@@ -58,7 +59,7 @@ impl App {
         }
         self.target = if hotkey { Target::current() } else { None };
         self.visible = true;
-        self.shell.position();
+        self.shell.position(hotkey);
         view(|v| {
             v.paused = self.shell.paused;
             v.list = false;
@@ -360,6 +361,11 @@ impl App {
                 self.shell.configure(&self.profile.root);
                 self.shell.tray(false);
             }
+            WIN_V => {
+                if let Err(err) = self.shell.toggle_win_v(&self.profile.root) {
+                    dialog(&format!("Could not change Win+V.\n\n{err}"), MB_ICONWARNING);
+                }
+            }
             STARTUP => match startup::toggle(self.shell.portable) {
                 Ok(true) => self
                     .shell
@@ -409,7 +415,7 @@ impl App {
                 break;
             }
             match msg.message {
-                WM_HOTKEY => self.open(true),
+                WM_HOTKEY | win_v::OPEN => self.open(true),
                 TRAY => match msg.lParam as u32 {
                     WM_LBUTTONUP => self.open(false),
                     WM_RBUTTONUP => {

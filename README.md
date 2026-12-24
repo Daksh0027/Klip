@@ -19,6 +19,8 @@ The palette uses the Windows 11 Desktop Acrylic backdrop when transparency effec
 
 To launch Klip each time you sign in to Windows, right-click the tray icon and select **Run at startup**. The option starts off. Select it again to turn off startup. If you move the executable, turn the option off and back on from its new location.
 
+To open Klip with **Win+V**, choose **Use Win+V for Klip** in the tray. It takes effect while Klip runs. Turn off the option to restore the Windows shortcut. If you already remapped Win+V in PowerToys, remove that mapping first. The palette opens near the text cursor when Windows reports its position and near the pointer otherwise.
+
 ## Search a screenshot
 
 With Klip running, press **Win+Shift+S** and snip an area containing text. Make sure the screenshot is copied to your Windows clipboard. Open Klip and type a word from the snip. Large screenshots can take a moment to index.

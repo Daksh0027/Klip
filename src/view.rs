@@ -8,16 +8,18 @@ use windows_sys::{
     core::w,
 };
 
-pub const WIDTH: i32 = 720;
-pub const HEIGHT: i32 = 448;
-pub const ROWS: usize = 10;
+pub const WIDTH: i32 = 540;
+pub const HEIGHT: i32 = 420;
+pub const ROWS: usize = 8;
 pub struct Preview {
     pub width: i32,
     pub height: i32,
     pub pixels: Vec<u8>,
 }
-const TOP: i32 = 84;
-const ROW: i32 = 32;
+pub const EDIT_X: i32 = 49;
+pub const EDIT_Y: i32 = 45;
+const TOP: i32 = 116;
+const ROW: i32 = 34;
 #[derive(Default)]
 pub struct View {
     pub rows: Vec<Hit>,
@@ -133,10 +135,10 @@ impl View {
         let draw = Canvas(dc);
         draw.fill(0, 0, WIDTH, HEIGHT, colors.border);
         draw.fill(1, 1, WIDTH - 2, HEIGHT - 2, colors.surface);
-        draw.fill(1, 52, WIDTH - 2, 1, colors.divider);
-        draw.fill(1, 409, WIDTH - 2, 1, colors.divider);
+        draw.fill(1, 82, WIDTH - 2, 1, colors.divider);
+        draw.fill(1, 388, WIDTH - 2, 1, colors.divider);
         if !self.acrylic || self.preview.is_some() {
-            draw.fill(1, 410, WIDTH - 2, 37, colors.footer);
+            draw.fill(1, 389, WIDTH - 2, 30, colors.footer);
         }
         let small = font(13, false);
         let label = font(13, true);
@@ -162,47 +164,50 @@ impl View {
         };
         let old = unsafe { SelectObject(dc, glyph) };
         if let Some(preview) = &self.preview {
-            draw.text(20, 26, 550, "Screenshot preview", colors.text, large, false);
+            draw.text(20, 24, 460, "Screenshot preview", colors.text, large, false);
             draw.bitmap(
                 (WIDTH - preview.width) / 2,
-                54 + (354 - preview.height) / 2,
+                86 + (298 - preview.height) / 2,
                 preview,
             );
             draw.text(
                 19,
-                428,
-                600,
+                404,
+                460,
                 "Esc or Space   Back to results",
                 colors.muted,
                 small,
                 false,
             );
         } else {
-            draw.text(20, 26, 25, "\u{E721}", colors.accent, glyph, false);
+            draw.text(19, 57, 25, "\u{E721}", colors.accent, glyph, false);
             draw.text(
-                605,
-                26,
-                93,
-                if self.paused { "Paused" } else { "Klip" },
+                18,
+                23,
+                250,
+                "Klip history",
                 if self.paused {
                     colors.muted
                 } else {
                     colors.accent
                 },
                 large,
-                true,
+                false,
             );
+            if self.paused {
+                draw.text(395, 23, 123, "Capture paused", colors.muted, small, true);
+            }
             let title = if self.query.trim().is_empty() {
                 "Recent history"
             } else {
                 "Search results"
             };
-            draw.text(20, 68, 210, title, colors.muted, label, false);
+            draw.text(20, 100, 210, title, colors.muted, label, false);
             if self.loading {
-                draw.text(225, 68, 150, "Searching…", colors.muted, small, false)
+                draw.text(215, 100, 115, "Searching…", colors.muted, small, false)
             }
-            draw.text(510, 68, 115, "Source", colors.muted, label, true);
-            draw.text(634, 68, 62, "Copied", colors.muted, label, true);
+            draw.text(370, 100, 88, "Source", colors.muted, label, true);
+            draw.text(466, 100, 52, "Copied", colors.muted, label, true);
             if self.rows.is_empty() && !self.loading {
                 let (heading, detail) = if self.error {
                     (
@@ -225,8 +230,8 @@ impl View {
                         "Copy some text or file paths to see them here.",
                     )
                 };
-                draw.text(36, 207, 646, heading, colors.text, large, false);
-                draw.text(36, 240, 646, detail, colors.muted, normal, false);
+                draw.text(36, 211, 460, heading, colors.text, large, false);
+                draw.text(36, 244, 460, detail, colors.muted, normal, false);
             }
             for (i, hit) in self.rows.iter().enumerate().skip(self.top).take(ROWS) {
                 let y = TOP + ROW * (i - self.top) as i32;
@@ -241,7 +246,7 @@ impl View {
                     (colors.text, colors.muted, colors.accent)
                 };
                 if selected {
-                    draw.fill(9, y, 702, ROW - 1, colors.selected);
+                    draw.card(9, y, WIDTH - 18, ROW - 3, colors.selected);
                     draw.fill(9, y + 4, 3, ROW - 9, accent);
                 }
                 let logo = if hit.pinned {
@@ -285,23 +290,24 @@ impl View {
                 } else {
                     &hit.preview
                 };
-                draw.text(50, y + 15, 445, preview, ink, normal, false);
+                draw.text(50, y + 15, 308, preview, ink, normal, false);
                 let source = hit.source.as_deref().unwrap_or("—");
                 draw.text(
-                    503,
+                    367,
                     y + 15,
-                    122,
+                    91,
                     source.strip_suffix(".exe").unwrap_or(source),
                     secondary,
                     small,
                     true,
                 );
-                draw.text(634, y + 15, 62, &age(hit.seen), secondary, small, true);
+                draw.text(466, y + 15, 52, &age(hit.seen), secondary, small, true);
             }
             if self.rows.len() > ROWS {
-                let h = 320 * ROWS / self.rows.len();
-                let offset = (320 - h) * self.top / (self.rows.len() - ROWS);
-                draw.fill(714, TOP + offset as i32, 3, h as i32, colors.muted);
+                let track = ROW as usize * ROWS;
+                let h = track * ROWS / self.rows.len();
+                let offset = (track - h) * self.top / (self.rows.len() - ROWS);
+                draw.fill(WIDTH - 6, TOP + offset as i32, 3, h as i32, colors.muted);
             }
             let actions = if self.list
                 && self
@@ -309,14 +315,14 @@ impl View {
                     .get(self.selected)
                     .is_some_and(|hit| hit.screenshot)
             {
-                "Enter   Paste image      Shift+Enter   Paste text      Space   Preview      Tab   Search"
+                "Enter  Paste image     Shift+Enter  Text     Space  Preview"
             } else if self.list {
-                "Enter   Paste      Ctrl+Enter   Copy      Ctrl+P   Pin      Del   Delete      Tab   Search"
+                "Enter  Paste     Ctrl+Enter  Copy     Ctrl+P  Pin     Del  Delete"
             } else {
-                "↑ ↓   Select      Enter   Paste      Ctrl+Enter   Copy      Ctrl+P   Pin      Tab   List"
+                "↑↓  Select     Enter  Paste     Ctrl+Enter  Copy     Tab  List"
             };
-            draw.text(19, 428, 610, actions, colors.muted, small, false);
-            draw.text(630, 428, 67, "Esc   Close", colors.muted, small, true);
+            draw.text(19, 404, 420, actions, colors.muted, small, false);
+            draw.text(450, 404, 68, "Esc   Close", colors.muted, small, true);
         }
         unsafe {
             SelectObject(dc, old);
@@ -329,6 +335,15 @@ impl View {
 
 struct Canvas(HDC);
 impl Canvas {
+    fn card(&self, x: i32, y: i32, width: i32, height: i32, color: u32) {
+        unsafe {
+            let region = CreateRoundRectRgn(x, y, x + width, y + height, 10, 10);
+            let brush = CreateSolidBrush(color);
+            FillRgn(self.0, region, brush);
+            DeleteObject(brush);
+            DeleteObject(region);
+        }
+    }
     fn bitmap(&self, x: i32, y: i32, img: &Preview) {
         self.pixels(x, y, img.width, img.height, &img.pixels)
     }
@@ -417,7 +432,7 @@ impl Canvas {
         for term in terms(q) {
             if let Some(start) = lower.find(&term.to_ascii_lowercase()) {
                 let left = width(&s[..start]);
-                let right = width(&s[..start + term.len()]).min(430);
+                let right = width(&s[..start + term.len()]).min(298);
                 if left < right {
                     self.fill(50 + left, y + 23, right - left, 2, accent);
                 }

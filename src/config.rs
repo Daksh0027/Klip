@@ -47,6 +47,8 @@ impl Profile {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub hotkey: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_win_v: bool,
 }
 
 impl Settings {
@@ -88,5 +90,12 @@ impl Settings {
             "Keep the standard copy, paste and cut shortcuts available"
         );
         Ok((mods, key[0] as u32))
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let temporary = root.join("settings.json.tmp");
+        fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(temporary, root.join("settings.json"))?;
+        Ok(())
     }
 }

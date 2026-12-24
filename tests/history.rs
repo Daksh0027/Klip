@@ -30,6 +30,7 @@ fn profiles_are_exclusive_and_keys_are_validated() -> Result<()> {
     ] {
         assert!(
             Settings {
+                replace_win_v: false,
                 hotkey: binding.into()
             }
             .binding()
