@@ -16,8 +16,9 @@ The release rerun used the same synthetic histories and device. Keyword search n
 | Selective prefix at 100,000 items, database p95 | 8.73 ms | 5.18 ms |
 | Vector scan at 100,000 items, warm p95 | 68.61 ms without a cache | 4.49 ms |
 | 500-item worker backfill including model load | 40.2 items/s | 516.9 items/s |
+| 10,000-item worker backfill including model load | Unmeasured | 437.6 items/s |
 
-The stricter word search no longer retrieves the garden entry solely through the shared word “the”. Its semantic score remains below the threshold. Both exact error codes still ranked first. This is a targeted regression check on a small fixture, with no claim about production false-match rates.
+The full synthetic backfill completed in 22.85 seconds and exceeded the 300 items/s target. The stricter word search no longer retrieves the garden entry solely through the shared word “the”. Its semantic score remains below the threshold. Both exact error codes still ranked first. This is a targeted regression check on a small fixture, with no claim about production false-match rates.
 
 The post-fix cold vector cache took 67.49 ms to load and scan at 100,000 rows. The first keyword update and final semantic refresh are separate, and the original UI and memory targets still need end-to-end measurement. The vector cache is held only during recent search activity and adds memory while warm. The baseline results and packaging checks follow.
 
