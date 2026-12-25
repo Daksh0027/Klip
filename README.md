@@ -12,6 +12,10 @@ The palette uses the Windows 11 Desktop Acrylic backdrop when transparency effec
 
 ## Start
 
+Download [Klip for Windows x64](https://github.com/Daksh0027/Klip/releases/latest/download/Klip-Windows-x64.zip) and choose **Extract All**. Keep the `models` folder beside `Klip.exe` for semantic search. The ZIP includes the local MiniLM model and tokenizer. The executable is unsigned.
+
+To update, quit Klip from the tray and replace the application files in the same folder. Keep your profile files if you use portable mode. If you change the executable path, turn **Run at startup** off and back on.
+
 1. Open `klip.exe`. The first launch asks whether to save clipboard history for this profile. Choosing **No** exits without starting capture.
 2. Choose **Yes** and look for the green K in the notification area, possibly under hidden icons. Klip saves new copies while it runs. Copy text in another app, then press **Ctrl+Shift+V**.
 3. Type part of a word. For example, `conn res` finds `connection reset`. Keyword search matches the significant prefixes together. Exact phrases get priority, and broad prefixes show a bounded set of recent matches. The empty query shows the latest 50 entries with pins first.
